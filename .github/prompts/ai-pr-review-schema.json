@@ -55,7 +55,7 @@
           },
           "suggestion": {
             "type": "string",
-            "maxLength": 12000,
+            "maxLength": 10000,
             "description": "Exact replacement text without Markdown fences; empty when has_suggestion is false"
           }
         },
