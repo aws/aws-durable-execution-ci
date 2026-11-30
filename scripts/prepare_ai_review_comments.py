@@ -463,7 +463,7 @@ def prepare_review(
         if type(has_suggestion) is not bool:
             raise ReviewValidationError(f"{label}.has_suggestion must be a boolean")
         suggestion = require_string(
-            comment["suggestion"], f"{label}.suggestion", maximum=12000
+            comment["suggestion"], f"{label}.suggestion", maximum=10000
         )
         if not has_suggestion and suggestion:
             raise ReviewValidationError(
