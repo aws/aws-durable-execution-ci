@@ -31,6 +31,17 @@ def job_block(workflow: str, job_name: str) -> str:
     return match.group(1)
 
 
+def step_block(job: str, step_name: str) -> str:
+    match = re.search(
+        rf"(?ms)^      - name: {re.escape(step_name)}\n"
+        r"(.*?)(?=^      - name: |\Z)",
+        job,
+    )
+    if match is None:
+        raise AssertionError(f"workflow step {step_name!r} was not found")
+    return match.group(1)
+
+
 class SlackSummaryTest(unittest.TestCase):
     def test_extracts_supported_event_content(self):
         cases = (
@@ -384,6 +395,124 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
         self.assertIn("--disable shell_tool", summarize)
         self.assertIn("--disable unified_exec", summarize)
         self.assertIn("--disable browser_use", summarize)
+
+    def test_codex_gets_aws_credentials_only_from_the_credential_server(self):
+        summarize = job_block(WORKFLOW, "summarize")
+        configure = step_block(summarize, "Configure AWS credentials for Codex")
+        model = step_block(summarize, "Generate concise notification summary")
+        start = model.index("start_aws_credential_server \\\n")
+        codex = model.index("sudo -u codex-summary -- env -i \\\n")
+        invocation = model[codex:model.index("--ephemeral", codex)]
+
+        self.assertIn("output-credentials: true", configure)
+        self.assertIn("output-env-credentials: false", configure)
+        self.assertIn(
+            "inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}",
+            configure,
+        )
+        policy = re.search(
+            r"(?ms)^      CODEX_BEDROCK_SESSION_POLICY: >-\n(.*?)\n    steps:",
+            summarize,
+        )
+        self.assertIsNotNone(policy)
+        self.assertEqual(
+            json.loads(" ".join(policy.group(1).split())),
+            {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": [
+                            "bedrock-mantle:CreateInference",
+                            "bedrock-mantle:GetProject",
+                            "bedrock-mantle:ListProjects",
+                            "bedrock-mantle:ListTagsForResources",
+                        ],
+                        "Resource": "*",
+                    }
+                ],
+            },
+        )
+        for script in (
+            "scripts/check_runtime_credentials.py",
+            "scripts/serve_aws_credentials.py",
+            "scripts/start_aws_credential_server.sh",
+        ):
+            with self.subTest(script=script):
+                self.assertIn(f"            {script}\n", summarize)
+        self.assertIn(
+            "start_aws_credential_server \\\n"
+            '            "${RUNNER_TEMP}/codex-summary-credential-server" \\\n'
+            "            codex-summary \\\n"
+            '            "$codex_bin" \\\n'
+            '            "$output_dir" \\\n'
+            "            --permission-profile :read-only\n",
+            model,
+        )
+        self.assertLess(start, codex)
+        self.assertIn("--sandbox read-only", invocation)
+        self.assertIn(
+            "--config 'shell_environment_policy.inherit=\"none\"'",
+            invocation,
+        )
+        self.assertIn(
+            'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
+            invocation,
+        )
+        self.assertIn(
+            'AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI"',
+            invocation,
+        )
+        for name in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+        ):
+            with self.subTest(name=name):
+                self.assertNotIn(f"{name}=", invocation)
+
+    def test_summary_is_checked_for_credentials_before_it_is_sent(self):
+        summarize = job_block(WORKFLOW, "summarize")
+        steps = re.findall(r"(?m)^      - name: (.+)$", summarize)
+        model = step_block(summarize, "Generate concise notification summary")
+        failure = step_block(summarize, "Fail on a failed credential check")
+        check = model.index("scripts/check_runtime_credentials.py")
+
+        self.assertLess(
+            model.index('"$unchecked_summary"'),
+            check,
+        )
+        self.assertLess(
+            check,
+            model.index('mv "$unchecked_summary" "${summary_dir}/raw-summary.txt"'),
+        )
+        self.assertNotIn('"${summary_dir}/raw-summary.txt"\n\n', model[:check])
+        # A found credential and a check that cannot run get different
+        # messages, and both discard the summary and fail the job.
+        self.assertIn('check_status="$?"', model)
+        self.assertIn(
+            'echo "credential-check=credential-found" >> "$GITHUB_OUTPUT"',
+            model,
+        )
+        self.assertIn('echo "credential-check=failed" >> "$GITHUB_OUTPUT"', model)
+        self.assertNotIn("credential-exposure", WORKFLOW)
+        self.assertIn("id: generate", model)
+        self.assertEqual(
+            steps.index("Generate concise notification summary") + 1,
+            steps.index("Fail on a failed credential check"),
+        )
+        self.assertLess(
+            steps.index("Fail on a failed credential check"),
+            steps.index("Finalize notification summary"),
+        )
+        self.assertIn(
+            "if: always() && "
+            "steps.generate.outputs.credential-check != ''",
+            failure,
+        )
+        self.assertIn("contained a runtime credential", failure)
+        self.assertIn("credential check could not run", failure)
+        self.assertIn("exit 1", failure)
 
     def test_toolkit_is_loaded_from_immutable_workflow_revision(self):
         summarize = job_block(WORKFLOW, "summarize")

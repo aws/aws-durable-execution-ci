@@ -94,6 +94,18 @@ jobs:
       contents: read
       id-token: write
       issues: read
+    env:
+      CODEX_BEDROCK_SESSION_POLICY: >-
+        {"Version":"2012-10-17","Statement":[{
+          "Effect":"Allow",
+          "Action":[
+            "bedrock-mantle:CreateInference",
+            "bedrock-mantle:GetProject",
+            "bedrock-mantle:ListProjects",
+            "bedrock-mantle:ListTagsForResources"
+          ],
+          "Resource":"*"
+        }]}
 
     steps:
       - name: Validate issue triage configuration
@@ -190,20 +202,7 @@ jobs:
           role-to-assume: ${{ secrets.BEDROCK_ROLE_ARN }}
           role-session-name: codex-issue-triage-${{ github.run_id }}
           aws-region: ${{ inputs['region'] || 'us-west-2' }}
-          inline-session-policy: |
-            {
-              "Version": "2012-10-17",
-              "Statement": [{
-                "Effect": "Allow",
-                "Action": [
-                  "bedrock-mantle:CreateInference",
-                  "bedrock-mantle:GetProject",
-                  "bedrock-mantle:ListProjects",
-                  "bedrock-mantle:ListTagsForResources"
-                ],
-                "Resource": "*"
-              }]
-            }
+          inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}
           mask-aws-account-id: true
           output-credentials: true
           output-env-credentials: false
@@ -213,8 +212,11 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ steps.aws-credentials.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-credentials.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws-credentials.outputs.aws-session-token }}
+          AWS_CREDENTIAL_EXPIRATION: ${{ steps.aws-credentials.outputs.aws-expiration }}
           AWS_REGION: ${{ inputs['region'] || 'us-west-2' }}
           AWS_DEFAULT_REGION: ${{ inputs['region'] || 'us-west-2' }}
+          AWS_ROLE_ARN: ${{ secrets.BEDROCK_ROLE_ARN }}
+          AWS_ROLE_SESSION_NAME: codex-issue-triage-${{ github.run_id }}
           TRIAGE_MODEL: ${{ steps.triage-config.outputs.model }}
           TRIAGE_REASONING_EFFORT: >-
             ${{ steps.triage-config.outputs.reasoning_effort }}
@@ -233,7 +235,13 @@ jobs:
           prompt_file="${toolkit_dir}/.ai-issue-triage-context/prompt.md"
           context_file="${toolkit_dir}/.ai-issue-triage-context/context.json"
           output_schema="${toolkit_dir}/.ai-issue-triage-context/output-schema.json"
-          trap 'sudo rm -rf "$output_dir"' EXIT
+          # shellcheck source=/dev/null
+          source "${toolkit_dir}/scripts/start_aws_credential_server.sh"
+          cleanup() {
+            stop_aws_credential_server
+            sudo rm -rf "$output_dir"
+          }
+          trap cleanup EXIT
 
           trusted_prompt="$(cat "$prompt_file")"
           sudo install \
@@ -250,6 +258,15 @@ jobs:
             : "${!required:?${required} is not set in the job environment}"
           done
 
+          # Only the credential server holds the AWS keys. Codex gets its
+          # loopback URI and token, and the sandbox must not reach it.
+          start_aws_credential_server \
+            "${RUNNER_TEMP}/codex-triage-credential-server" \
+            codex-triage \
+            "$codex_bin" \
+            "$output_dir" \
+            --permission-profile :read-only
+
           triage_ready=false
           for attempt in 1 2; do
             sudo -u codex-triage -- rm -f "$output_file"
@@ -258,9 +275,8 @@ jobs:
             # The model receives only this allowlist. `env -i` makes that true
             # regardless of the runner image's sudo env_reset/env_keep policy.
             if sudo -u codex-triage -- env -i \
-              AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
-              AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
-              AWS_SESSION_TOKEN="$AWS_SESSION_TOKEN" \
+              AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
+              AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
               AWS_REGION="$AWS_REGION" \
               AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
               AWS_EC2_METADATA_DISABLED=true \
@@ -332,6 +348,18 @@ jobs:
 
           if [[ "$triage_ready" != "true" ]]; then
             echo "::error::Codex did not return valid issue labels after two attempts."
+            exit 1
+          fi
+
+          # Nothing Codex wrote leaves the job if it holds an issued
+          # credential or the server token.
+          if ! AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
+            python3 "$toolkit_dir/scripts/check_runtime_credentials.py" \
+              "$AWS_CREDENTIAL_SERVER_AUDIT" \
+              "$raw_result" \
+              "$validated_file"
+          then
+            rm -f "$raw_result" "$validated_file"
             exit 1
           fi
 

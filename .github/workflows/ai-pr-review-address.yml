@@ -162,7 +162,9 @@ jobs:
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          sparse-checkout: scripts/codex_issue_implementation.py
+          sparse-checkout: |
+            scripts/check_runtime_credentials.py
+            scripts/codex_issue_implementation.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 

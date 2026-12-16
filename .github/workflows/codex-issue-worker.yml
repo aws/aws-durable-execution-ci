@@ -112,10 +112,12 @@ jobs:
             .github/prompts/codex-issue-implementation-schema.json
             package.json
             package-lock.json
+            scripts/check_runtime_credentials.py
             scripts/codex_issue_implementation.py
             scripts/install_codex_cli.sh
             scripts/prepare_codex_implementation_user.sh
             scripts/serve_aws_credentials.py
+            scripts/start_aws_credential_server.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -327,17 +329,12 @@ jobs:
           prompt_file="${RUNNER_TEMP}/codex-implementation-prompt.md"
           trusted_instructions="${RUNNER_TEMP}/codex-trusted-instructions.json"
           credential_proxy_dir="${RUNNER_TEMP}/codex-credential-proxy"
-          credential_port_file="${credential_proxy_dir}/port"
-          credential_audit_file="${credential_proxy_dir}/credentials.json"
-          credential_log="${credential_proxy_dir}/server.log"
-          credential_proxy_pid=""
           trusted_prompt="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation.md"
           trusted_schema="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation-schema.json"
+          # shellcheck source=/dev/null
+          source "$TOOLKIT_PATH/scripts/start_aws_credential_server.sh"
           cleanup() {
-            if [[ -n "$credential_proxy_pid" ]]; then
-              kill "$credential_proxy_pid" 2>/dev/null || true
-              wait "$credential_proxy_pid" 2>/dev/null || true
-            fi
+            stop_aws_credential_server
             rm -rf "$credential_proxy_dir"
             sudo rm -rf "$output_parent"
           }
@@ -374,85 +371,22 @@ jobs:
             /dev/null \
             "$output_file"
 
-          install -d -m 700 "$credential_proxy_dir"
-          credential_proxy_token="$(openssl rand -hex 32)"
-          echo "::add-mask::$credential_proxy_token"
-          CODEX_CREDENTIAL_PROXY_TOKEN="$credential_proxy_token" \
-          python3 \
-            "$TOOLKIT_PATH/scripts/serve_aws_credentials.py" \
-            "$credential_port_file" \
-            "$credential_audit_file" \
-            >"$credential_log" 2>&1 &
-          credential_proxy_pid="$!"
-
-          for _ in {1..100}; do
-            if [[ -s "$credential_port_file" ]]; then
-              break
-            fi
-            if ! kill -0 "$credential_proxy_pid" 2>/dev/null; then
-              cat "$credential_log" >&2
-              exit 1
-            fi
-            sleep 0.1
-          done
-          if [[ ! -s "$credential_port_file" ]]; then
-            echo "AWS credential proxy did not become ready" >&2
-            exit 1
-          fi
-          credential_port="$(cat "$credential_port_file")"
-          if [[ ! "$credential_port" =~ ^[0-9]+$ ]]; then
-            echo "AWS credential proxy returned an invalid port" >&2
-            exit 1
-          fi
-          credential_uri="http://127.0.0.1:${credential_port}/credentials"
-
-          sudo -u codex-implement -- env -i \
-            HOME=/home/codex-implement \
-            PATH="$PATH" \
+          # Only the credential server holds the AWS keys. Codex and its
+          # sandboxed tools get its loopback URI and token, and the sandbox
+          # must not reach it.
+          start_aws_credential_server \
+            "$credential_proxy_dir" \
+            codex-implement \
             "$codex_bin" \
-            sandbox \
+            "$GITHUB_WORKSPACE" \
             --config 'sandbox_workspace_write.network_access=false' \
-            --permission-profile :workspace \
-            --cd "$GITHUB_WORKSPACE" \
-            /usr/bin/true
-
-          # A model tool that learns the proxy token must still be unable to
-          # reach the runner-owned credential endpoint.
-          if sudo -u codex-implement -- env -i \
-            HOME=/home/codex-implement \
-            PATH="$PATH" \
-            "$codex_bin" \
-            sandbox \
-            --config 'sandbox_workspace_write.network_access=false' \
-            --permission-profile :workspace \
-            --cd "$GITHUB_WORKSPACE" \
-            /usr/bin/curl \
-            --fail \
-            --silent \
-            --show-error \
-            --header "Authorization: $credential_proxy_token" \
-            "$credential_uri" \
-            >/dev/null 2>&1; then
-            echo "network-disabled model tools reached AWS credentials" >&2
-            exit 1
-          fi
-
-          unset \
-            ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-            ACTIONS_ID_TOKEN_REQUEST_URL \
-            AWS_ACCESS_KEY_ID \
-            AWS_CREDENTIAL_EXPIRATION \
-            AWS_ROLE_ARN \
-            AWS_ROLE_SESSION_NAME \
-            AWS_SECRET_ACCESS_KEY \
-            AWS_SESSION_TOKEN \
-            CODEX_BEDROCK_SESSION_POLICY
+            --permission-profile :workspace
 
           # The runner intentionally opens stdin before sudo changes users.
           # shellcheck disable=SC2024
           sudo -u codex-implement -- env -i \
-            AWS_CONTAINER_AUTHORIZATION_TOKEN="$credential_proxy_token" \
-            AWS_CONTAINER_CREDENTIALS_FULL_URI="$credential_uri" \
+            AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
+            AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
             AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
             AWS_EC2_METADATA_DISABLED=true \
             AWS_REGION="$AWS_REGION" \
@@ -517,9 +451,9 @@ jobs:
           sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
           sudo chmod -R u+rwX,go-rwx "$GITHUB_WORKSPACE"
 
-          export AWS_CONTAINER_AUTHORIZATION_TOKEN="$credential_proxy_token"
-          export CODEX_CREDENTIAL_PROXY_TOKEN="$credential_proxy_token"
-          export CODEX_RUNTIME_CREDENTIALS_PATH="$credential_audit_file"
+          export AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
+          export CODEX_CREDENTIAL_PROXY_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
+          export CODEX_RUNTIME_CREDENTIALS_PATH="$AWS_CREDENTIAL_SERVER_AUDIT"
           python3 "$TOOLKIT_PATH/scripts/codex_issue_implementation.py" \
             validate-model \
             "${RUNNER_TEMP}/codex-implementation-result.json" \
@@ -570,7 +504,9 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .codex-publication-toolkit
-          sparse-checkout: scripts/codex_issue_implementation.py
+          sparse-checkout: |
+            scripts/check_runtime_credentials.py
+            scripts/codex_issue_implementation.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -582,6 +518,7 @@ jobs:
 
           install -d -m 755 "$TOOLKIT_PATH/scripts"
           cp \
+            .codex-publication-toolkit/scripts/check_runtime_credentials.py \
             .codex-publication-toolkit/scripts/codex_issue_implementation.py \
             "$TOOLKIT_PATH/scripts/"
           chmod -R a-w "$TOOLKIT_PATH"

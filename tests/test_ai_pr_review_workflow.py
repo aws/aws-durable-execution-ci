@@ -47,6 +47,34 @@ def input_block(workflow: str, input_name: str) -> str:
     return match.group(1)
 
 
+def step_block(job: str, step_name: str) -> str:
+    match = re.search(
+        rf"(?ms)^      - name: {re.escape(step_name)}\n"
+        r"(.*?)(?=^      - name: |\Z)",
+        job,
+    )
+    if match is None:
+        raise AssertionError(f"workflow step {step_name!r} was not found")
+    return match.group(1)
+
+
+def session_policy(job: str) -> dict:
+    match = re.search(
+        r"(?ms)^      CODEX_BEDROCK_SESSION_POLICY: >-\n(.*?)\n\n",
+        job,
+    )
+    if match is None:
+        raise AssertionError("job has no CODEX_BEDROCK_SESSION_POLICY")
+    return json.loads(" ".join(match.group(1).split()))
+
+
+AWS_KEY_NAMES = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+)
+
+
 def enabled_guard(input_name: str) -> str:
     return f"format('{{0}}', inputs['{input_name}']) != 'false'"
 
@@ -425,6 +453,217 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
                     "TRIGGER_METADATA_BASE64: "
                     "${{ inputs['trigger-metadata-base64'] }}",
                     post,
+                )
+
+    def test_session_policies_keep_their_actions(self):
+        expected = {
+            CLAUDE_WORKFLOW: [
+                "bedrock:InvokeModel",
+                "bedrock:InvokeModelWithResponseStream",
+            ],
+            CODEX_WORKFLOW: [
+                "bedrock-mantle:CreateInference",
+                "bedrock-mantle:GetProject",
+                "bedrock-mantle:ListProjects",
+                "bedrock-mantle:ListTagsForResources",
+            ],
+        }
+        for workflow, actions in expected.items():
+            with self.subTest(workflow=workflow.splitlines()[0]):
+                generate = job_block(workflow, "generate")
+                self.assertEqual(
+                    session_policy(generate),
+                    {
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Effect": "Allow",
+                                "Action": actions,
+                                "Resource": "*",
+                            }
+                        ],
+                    },
+                )
+                self.assertIn(
+                    "inline-session-policy: "
+                    "${{ env.CODEX_BEDROCK_SESSION_POLICY }}",
+                    generate,
+                )
+                configure = step_block(
+                    generate,
+                    "Configure AWS credentials for "
+                    + ("Claude" if workflow is CLAUDE_WORKFLOW else "Codex"),
+                )
+                self.assertIn("output-credentials: true", configure)
+                self.assertIn("output-env-credentials: false", configure)
+
+    def test_codex_gets_aws_credentials_only_from_the_credential_server(self):
+        generate = job_block(CODEX_WORKFLOW, "generate")
+        model = step_block(
+            generate,
+            "Review pull request with Codex on Amazon Bedrock",
+        )
+        start = model.index("start_aws_credential_server \\\n")
+        codex = model.index("sudo -u codex-review -- env -i \\\n")
+        invocation = model[codex:model.index("--ephemeral", codex)]
+
+        self.assertIn(
+            'source "${toolkit_dir}/scripts/start_aws_credential_server.sh"',
+            model,
+        )
+        self.assertIn(
+            "start_aws_credential_server \\\n"
+            '            "${RUNNER_TEMP}/codex-review-credential-server" \\\n'
+            "            codex-review \\\n"
+            '            "$codex_bin" \\\n'
+            '            "$GITHUB_WORKSPACE" \\\n'
+            "            --permission-profile :read-only\n",
+            model,
+        )
+        self.assertLess(start, codex)
+        self.assertIn(
+            'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
+            invocation,
+        )
+        self.assertIn(
+            'AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI"',
+            invocation,
+        )
+        for name in AWS_KEY_NAMES:
+            with self.subTest(name=name):
+                self.assertNotIn(f"{name}=", invocation)
+        self.assertIn("--config 'default_permissions=\":read-only\"'", invocation)
+        self.assertIn(
+            "--config 'shell_environment_policy.inherit=\"core\"'",
+            invocation,
+        )
+        self.assertIn(
+            "'shell_environment_policy.exclude="
+            '["AWS_*","GH_*","GITHUB_*"]\'',
+            invocation,
+        )
+
+    def test_claude_gets_aws_credentials_only_from_the_credential_server(self):
+        generate = job_block(CLAUDE_WORKFLOW, "generate")
+        steps = re.findall(r"(?m)^      - name: (.+)$", generate)
+        start = step_block(generate, "Start AWS credential server for Claude")
+        review = step_block(
+            generate,
+            "Review pull request with Claude on Amazon Bedrock",
+        )
+        stop = step_block(generate, "Stop AWS credential server")
+
+        self.assertLess(
+            steps.index("Start AWS credential server for Claude"),
+            steps.index("Review pull request with Claude on Amazon Bedrock"),
+        )
+        self.assertLess(
+            steps.index("Review pull request with Claude on Amazon Bedrock"),
+            steps.index("Stop AWS credential server"),
+        )
+        self.assertIn(
+            "source .ai-review-toolkit/scripts/start_aws_credential_server.sh",
+            start,
+        )
+        self.assertIn(
+            'start_aws_credential_server "${RUNNER_TEMP}/claude-credential-server"\n',
+            start,
+        )
+        # A failed start stops the server in this step, and a successful
+        # start leaves it running for the review step.
+        stop_unless_started = (
+            "trap '[[ \"$server_started\" == true ]] || "
+            "stop_aws_credential_server' EXIT\n"
+        )
+        self.assertIn("server_started=false\n", start)
+        self.assertIn(stop_unless_started, start)
+        self.assertNotIn("trap 'stop_aws_credential_server' EXIT", start)
+        self.assertLess(
+            start.index(stop_unless_started),
+            start.index('start_aws_credential_server "${RUNNER_TEMP}'),
+        )
+        self.assertLess(
+            start.index('>> "$GITHUB_OUTPUT"'),
+            start.index("server_started=true\n"),
+        )
+        for name in AWS_KEY_NAMES:
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"{name}: ${{{{ steps.aws-credentials.outputs.",
+                    start,
+                )
+        self.assertNotIn("steps.aws-credentials", review)
+        self.assertIn(
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN: "
+            "${{ steps.credential-server.outputs.token }}",
+            review,
+        )
+        self.assertIn(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI: "
+            "${{ steps.credential-server.outputs.uri }}",
+            review,
+        )
+        self.assertIn("AWS_ACCESS_KEY_ID: unused-see-credential-server", review)
+        self.assertIn(
+            "AWS_SECRET_ACCESS_KEY: unused-see-credential-server",
+            review,
+        )
+        self.assertNotIn("AWS_SESSION_TOKEN", review)
+        self.assertIn("if: always() && steps.credential-server.outputs.pid", stop)
+        self.assertIn(
+            '--disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"',
+            review,
+        )
+
+        wrapper = (REPO_ROOT / "scripts/run_claude_isolated.sh").read_text(
+            encoding="utf-8"
+        )
+        allowlist = re.search(r"(?ms)^allowlist=\(\n(.*?)^\)", wrapper)
+        self.assertIsNotNone(allowlist)
+        names = allowlist.group(1).split()
+        self.assertIn("AWS_CONTAINER_CREDENTIALS_FULL_URI", names)
+        self.assertIn("AWS_CONTAINER_AUTHORIZATION_TOKEN", names)
+        for name in AWS_KEY_NAMES:
+            with self.subTest(name=name):
+                self.assertNotIn(name, names)
+
+    def test_reviews_are_checked_for_credentials_before_upload(self):
+        cases = (
+            (
+                CODEX_WORKFLOW,
+                "Review pull request with Codex on Amazon Bedrock",
+                "Upload Codex review",
+                '"$review_file"',
+            ),
+            (
+                CLAUDE_WORKFLOW,
+                "Save Claude review",
+                "Upload Claude review",
+                '"$review_file"',
+            ),
+        )
+        for workflow, check_step, upload_step, checked in cases:
+            with self.subTest(workflow=workflow.splitlines()[0]):
+                generate = job_block(workflow, "generate")
+                steps = re.findall(r"(?m)^      - name: (.+)$", generate)
+                check = step_block(generate, check_step)
+                upload = step_block(generate, upload_step)
+
+                self.assertEqual(
+                    steps.index(check_step) + 1,
+                    steps.index(upload_step),
+                )
+                self.assertRegex(
+                    check,
+                    r"scripts/check_runtime_credentials\.py\"? \\\n"
+                    r"\s+\"\$\{?[A-Z_]*AUDIT\}?\" \\\n"
+                    rf"\s+{re.escape(checked)}\n",
+                )
+                self.assertIn('rm -f "$review_file"', check)
+                self.assertNotIn("if: always()", upload)
+                self.assertIn(
+                    "needs: generate",
+                    job_block(workflow, "post"),
                 )
 
     def test_review_contract_requires_stable_finding_correlation(self):
