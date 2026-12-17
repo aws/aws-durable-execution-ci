@@ -22,14 +22,14 @@ if ! sudo -H -u claude-review -- test -x "${bun_dir}/bun"; then
   exit 1
 fi
 
-# Claude receives only this allowlist: its Bedrock credentials and the
-# action's subprocess-isolation controls. `env -i` makes that true regardless
-# of the runner image's sudo env_reset/env_keep policy. Unset variables are
-# skipped rather than passed as empty strings.
+# Claude receives only this allowlist: the local AWS credential server's URI
+# and token, its Bedrock settings, and the action's subprocess-isolation
+# controls. `env -i` makes that true regardless of the runner image's sudo
+# env_reset/env_keep policy. Unset variables are skipped rather than passed as
+# empty strings.
 allowlist=(
-  AWS_ACCESS_KEY_ID
-  AWS_SECRET_ACCESS_KEY
-  AWS_SESSION_TOKEN
+  AWS_CONTAINER_CREDENTIALS_FULL_URI
+  AWS_CONTAINER_AUTHORIZATION_TOKEN
   AWS_REGION
   AWS_DEFAULT_REGION
   AWS_BEARER_TOKEN_BEDROCK

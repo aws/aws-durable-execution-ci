@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import check_runtime_credentials
+
 
 ADDRESS_COMMAND = "/ai address"
 IMPLEMENT_COMMAND = "/ai implement"
@@ -2633,51 +2635,22 @@ def validate_staged_blob_sizes(
 
 
 def runtime_credential_values() -> list[bytes]:
-    values: set[bytes] = set()
-    for name in (
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-        "CODEX_CREDENTIAL_PROXY_TOKEN",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-    ):
-        value = os.environ.get(name, "")
-        if value:
-            values.add(value.encode("utf-8"))
-
+    # check_runtime_credentials.py holds the rule for the AI review, triage
+    # and notification jobs too.
     audit_path = os.environ.get("CODEX_RUNTIME_CREDENTIALS_PATH", "")
-    if audit_path:
-        path = Path(audit_path)
-        try:
-            if path.stat().st_size > 5_000_000:
-                raise ImplementationError(
-                    "runtime credential audit is too large"
-                )
-            audited = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise ImplementationError(
-                "runtime credential audit is invalid"
-            ) from error
-        if (
-            not isinstance(audited, list)
-            or len(audited) > 100
-            or any(
-                not isinstance(value, str)
-                or not value
-                for value in audited
-            )
-        ):
-            raise ImplementationError(
-                "runtime credential audit is invalid"
-            )
-        values.update(value.encode("utf-8") for value in audited)
-    return sorted(values)
+    try:
+        return check_runtime_credentials.runtime_credential_values(
+            Path(audit_path) if audit_path else None
+        )
+    except check_runtime_credentials.CredentialCheckError as error:
+        raise ImplementationError(str(error)) from error
 
 
 def contains_runtime_credential(content: bytes) -> bool:
-    return any(value in content for value in runtime_credential_values())
+    return check_runtime_credentials.contains_runtime_credential(
+        content,
+        runtime_credential_values(),
+    )
 
 
 def staged_blobs_contain_runtime_credential(

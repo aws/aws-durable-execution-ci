@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -44,7 +45,12 @@ SCHEMA = json.loads(
 USER_SCRIPT = (
     REPO_ROOT / "scripts/prepare_codex_implementation_user.sh"
 ).read_text(encoding="utf-8")
+CREDENTIAL_SERVER_SCRIPT = (
+    REPO_ROOT / "scripts/start_aws_credential_server.sh"
+).read_text(encoding="utf-8")
 SCRIPT_PATH = REPO_ROOT / "scripts/codex_issue_implementation.py"
+# The script imports check_runtime_credentials from its own directory.
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "codex_issue_implementation",
     SCRIPT_PATH,
@@ -3973,6 +3979,35 @@ class ValidationPolicyTest(unittest.TestCase):
                     )
                 )
 
+    def test_worker_uses_the_shared_credential_rule(self):
+        # As in the AI review, triage and notification jobs, a credential
+        # written with a JSON escape is still found.
+        with patch.dict(
+            os.environ,
+            {"AWS_SESSION_TOKEN": "test-session-token"},
+            clear=True,
+        ):
+            self.assertTrue(
+                IMPLEMENTATION.contains_runtime_credential(
+                    b'{"summary":"\\u0074est-session-token"}'
+                )
+            )
+
+    def test_invalid_runtime_credential_audit_is_an_implementation_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit_path = Path(directory) / "credentials.json"
+            audit_path.write_text("[]", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"CODEX_RUNTIME_CREDENTIALS_PATH": str(audit_path)},
+                clear=True,
+            ):
+                with self.assertRaisesRegex(
+                    IMPLEMENTATION.ImplementationError,
+                    "runtime credential audit is invalid",
+                ):
+                    IMPLEMENTATION.runtime_credential_values()
+
     def test_binary_staged_content_cannot_hide_a_runtime_credential(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -5979,17 +6014,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("\n            2h \\\n", model.group(1))
         self.assertIn(
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-            model.group(1),
+            CREDENTIAL_SERVER_SCRIPT,
         )
         self.assertIn("AWS_ROLE_ARN:", model.group(1))
         self.assertIn("AWS_ROLE_SESSION_NAME:", model.group(1))
         self.assertIn(
-            '"$credential_audit_file" \\\n',
+            'source "$TOOLKIT_PATH/scripts/start_aws_credential_server.sh"\n',
             model.group(1),
         )
         self.assertIn(
             "CODEX_RUNTIME_CREDENTIALS_PATH="
-            '"$credential_audit_file"',
+            '"$AWS_CREDENTIAL_SERVER_AUDIT"',
             model.group(1),
         )
         self.assertNotIn("runtime_aws_access_key_id", model.group(1))
@@ -6002,7 +6037,41 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         assert checkout is not None
         self.assertIn("sparse-checkout-cone-mode: false", checkout.group(1))
-        self.assertIn("scripts/serve_aws_credentials.py", checkout.group(1))
+        for script in (
+            "scripts/check_runtime_credentials.py",
+            "scripts/serve_aws_credentials.py",
+            "scripts/start_aws_credential_server.sh",
+        ):
+            with self.subTest(script=script):
+                self.assertIn(script, checkout.group(1))
+
+    def test_every_toolkit_with_the_worker_script_has_the_credential_check(self):
+        # codex_issue_implementation.py imports check_runtime_credentials.py,
+        # so every checkout that loads the first must load the second.
+        checkouts = 0
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.yml")):
+            workflow = path.read_text(encoding="utf-8")
+            for sparse in re.findall(
+                r"(?ms)^          sparse-checkout: (\|\n.*?|[^\n]+\n)"
+                r"(?=^          [a-z-]+:|^      - |\Z)",
+                workflow,
+            ):
+                if "scripts/codex_issue_implementation.py" not in sparse:
+                    continue
+                checkouts += 1
+                with self.subTest(workflow=path.name):
+                    self.assertIn("scripts/check_runtime_credentials.py", sparse)
+        self.assertEqual(checkouts, 3)
+        publication = re.search(
+            r"(?ms)^      - name: Reserve trusted publication toolkit\n"
+            r"(.*?)(?=^      - name:|\Z)",
+            WORKER_WORKFLOW,
+        )
+        assert publication is not None
+        self.assertIn(
+            ".codex-publication-toolkit/scripts/check_runtime_credentials.py",
+            publication.group(1),
+        )
 
     def test_reasoning_effort_defaults_to_xhigh(self):
         self.assertEqual(WORKFLOW.count("default: xhigh"), 2)
@@ -6137,27 +6206,38 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("--skip-git-repo-check", block)
         self.assertNotIn("codex-implementation-env", WORKER_WORKFLOW)
         self.assertIn(
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI=\"$credential_uri\"",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI=\"$AWS_CREDENTIAL_SERVER_URI\"",
             block,
         )
         self.assertNotIn("--sandbox-state-disable-network", block)
-        self.assertEqual(block.count("--permission-profile :workspace"), 2)
-        self.assertEqual(block.count('--cd "$GITHUB_WORKSPACE"'), 3)
+        # The shared script starts the credential server and probes the
+        # sandbox with the options the worker gives Codex.
+        start = (
+            "start_aws_credential_server \\\n"
+            '            "$credential_proxy_dir" \\\n'
+            "            codex-implement \\\n"
+            '            "$codex_bin" \\\n'
+            '            "$GITHUB_WORKSPACE" \\\n'
+            "            --config 'sandbox_workspace_write.network_access=false' \\\n"
+            "            --permission-profile :workspace\n"
+        )
+        self.assertIn(start, block)
+        self.assertLess(block.index("trap cleanup EXIT"), block.index(start))
+        self.assertIn("            stop_aws_credential_server\n", block)
+        self.assertNotIn("serve_aws_credentials.py", block)
+        self.assertEqual(block.count("--permission-profile :workspace"), 1)
+        self.assertEqual(block.count('--cd "$GITHUB_WORKSPACE"'), 1)
         self.assertEqual(
             block.count(
                 "sandbox_workspace_write.network_access=false"
             ),
-            3,
+            2,
         )
-        self.assertIn(
-            "network-disabled model tools reached AWS credentials",
-            block,
-        )
-        self.assertIn("/usr/bin/true", block)
         self.assertIn("sudo -u codex-implement -- env -i", block)
         model_command_start = block.rindex(
             "sudo -u codex-implement -- env -i"
         )
+        self.assertLess(block.index(start), model_command_start)
         model_command = block[
             model_command_start:
             block.index('"$codex_bin" \\\n', model_command_start)

@@ -100,6 +100,85 @@ exec "$@"
                     {"args": ["--max-turns", "20", *args], "input": prompt},
                 )
 
+    def test_claude_gets_the_credential_server_and_no_aws_keys(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            sudo = fake_bin / "sudo"
+            sudo.write_text(
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "-H" ]]; then shift; fi
+[[ "$1" == "-u" && "$2" == "claude-review" && "$3" == "--" ]]
+shift 3
+exec "$@"
+""",
+                encoding="utf-8",
+            )
+            sudo.chmod(0o755)
+            action = root / "action"
+            bun = action / "bin/bun"
+            bun.parent.mkdir(parents=True)
+            bun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bun.chmod(0o755)
+            cli = action / (
+                "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
+            )
+            cli.parent.mkdir(parents=True)
+            capture = root / "cli-env.json"
+            cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os\n"
+                f"with open({str(capture)!r}, 'w') as handle:\n"
+                "    json.dump(dict(os.environ), handle)\n",
+                encoding="utf-8",
+            )
+            cli.chmod(0o755)
+
+            completed = subprocess.run(
+                ["bash", str(WRAPPER)],
+                env={
+                    **os.environ,
+                    "AWS_ACCESS_KEY_ID": "unused-see-credential-server",
+                    "AWS_SECRET_ACCESS_KEY": "unused-see-credential-server",
+                    "AWS_SESSION_TOKEN": "session-token",
+                    "AWS_CONTAINER_AUTHORIZATION_TOKEN": "server-token",
+                    "AWS_CONTAINER_CREDENTIALS_FULL_URI": (
+                        "http://127.0.0.1:4321/credentials"
+                    ),
+                    "AWS_REGION": "us-east-1",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-token",
+                    "GITHUB_ACTION_PATH": str(action),
+                    "GITHUB_TOKEN": "github-token",
+                    "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                },
+                input="",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            environment = json.loads(capture.read_text(encoding="utf-8"))
+            self.assertEqual(
+                environment["AWS_CONTAINER_CREDENTIALS_FULL_URI"],
+                "http://127.0.0.1:4321/credentials",
+            )
+            self.assertEqual(
+                environment["AWS_CONTAINER_AUTHORIZATION_TOKEN"],
+                "server-token",
+            )
+            self.assertEqual(environment["AWS_EC2_METADATA_DISABLED"], "true")
+            for name in (
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+                "GITHUB_TOKEN",
+            ):
+                self.assertNotIn(name, environment)
+
 
 if __name__ == "__main__":
     unittest.main()

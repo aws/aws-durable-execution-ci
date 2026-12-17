@@ -68,6 +68,17 @@ jobs:
       id-token: write
     env:
       BEDROCK_ROLE_ARN: ${{ secrets.BEDROCK_ROLE_ARN }}
+      CODEX_BEDROCK_SESSION_POLICY: >-
+        {"Version":"2012-10-17","Statement":[{
+          "Effect":"Allow",
+          "Action":[
+            "bedrock-mantle:CreateInference",
+            "bedrock-mantle:GetProject",
+            "bedrock-mantle:ListProjects",
+            "bedrock-mantle:ListTagsForResources"
+          ],
+          "Resource":"*"
+        }]}
     steps:
       - name: Validate notification summary configuration
         id: summary-config
@@ -94,8 +105,11 @@ jobs:
           sparse-checkout: |
             package.json
             package-lock.json
+            scripts/check_runtime_credentials.py
             scripts/install_codex_cli.sh
             scripts/prepare_ai_summary_user.sh
+            scripts/serve_aws_credentials.py
+            scripts/start_aws_credential_server.sh
             scripts/summarize_notification.py
           sparse-checkout-cone-mode: false
           fetch-depth: 1
@@ -132,20 +146,7 @@ jobs:
           role-to-assume: ${{ env.BEDROCK_ROLE_ARN }}
           role-session-name: codex-notification-summary-${{ github.run_id }}
           aws-region: ${{ inputs['region'] || 'us-east-1' }}
-          inline-session-policy: |
-            {
-              "Version": "2012-10-17",
-              "Statement": [{
-                "Effect": "Allow",
-                "Action": [
-                  "bedrock-mantle:CreateInference",
-                  "bedrock-mantle:GetProject",
-                  "bedrock-mantle:ListProjects",
-                  "bedrock-mantle:ListTagsForResources"
-                ],
-                "Resource": "*"
-              }]
-            }
+          inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}
           mask-aws-account-id: true
           output-credentials: true
           output-env-credentials: false
@@ -154,17 +155,22 @@ jobs:
         if: >-
           env.BEDROCK_ROLE_ARN != '' &&
           steps.aws-credentials.outcome == 'success'
+        id: generate
         continue-on-error: true
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws-credentials.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-credentials.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws-credentials.outputs.aws-session-token }}
+          AWS_CREDENTIAL_EXPIRATION: ${{ steps.aws-credentials.outputs.aws-expiration }}
           AWS_REGION: ${{ inputs['region'] || 'us-east-1' }}
           AWS_DEFAULT_REGION: ${{ inputs['region'] || 'us-east-1' }}
+          AWS_ROLE_ARN: ${{ env.BEDROCK_ROLE_ARN }}
+          AWS_ROLE_SESSION_NAME: codex-notification-summary-${{ github.run_id }}
           SUMMARY_MODEL: ${{ steps.summary-config.outputs.model }}
         run: |
           set -euo pipefail
 
+          toolkit_dir="${GITHUB_WORKSPACE}/.notification-toolkit"
           codex_bin="$(command -v codex)"
           summary_dir="${RUNNER_TEMP}/notification-summary"
           prompt_file="${summary_dir}/prompt.txt"
@@ -173,7 +179,15 @@ jobs:
             sudo -u codex-summary mktemp -d -t codex-notification-summary.XXXXXX
           )"
           model_output="${output_dir}/summary.txt"
-          trap 'sudo rm -rf "$output_dir"' EXIT
+          unchecked_summary="${summary_dir}/unchecked-summary.txt"
+          # shellcheck source=/dev/null
+          source "${toolkit_dir}/scripts/start_aws_credential_server.sh"
+          cleanup() {
+            stop_aws_credential_server
+            sudo rm -rf "$output_dir"
+            rm -f "$unchecked_summary"
+          }
+          trap cleanup EXIT
 
           trusted_prompt="$(cat "$prompt_file")"
           cd /tmp
@@ -181,12 +195,20 @@ jobs:
             : "${!required:?${required} is not set in the job environment}"
           done
 
+          # Only the credential server holds the AWS keys. Codex gets its
+          # loopback URI and token, and the sandbox must not reach it.
+          start_aws_credential_server \
+            "${RUNNER_TEMP}/codex-summary-credential-server" \
+            codex-summary \
+            "$codex_bin" \
+            "$output_dir" \
+            --permission-profile :read-only
+
           # The model receives only this allowlist. `env -i` makes that true
           # regardless of the runner image's sudo env_reset/env_keep policy.
           sudo -u codex-summary -- env -i \
-            AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
-            AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
-            AWS_SESSION_TOKEN="$AWS_SESSION_TOKEN" \
+            AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
+            AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
             AWS_REGION="$AWS_REGION" \
             AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
             AWS_EC2_METADATA_DISABLED=true \
@@ -238,7 +260,39 @@ jobs:
             -o "$(id -un)" \
             -g "$(id -gn)" \
             "$model_output" \
-            "${summary_dir}/raw-summary.txt"
+            "$unchecked_summary"
+
+          # Nothing Codex wrote leaves the job if it holds an issued
+          # credential or the server token. Without raw-summary.txt the
+          # finalize step sends the fallback summary, which Codex did not
+          # write. The check exits 1 when it finds a credential and 2 when
+          # it cannot run, and either way discards the summary.
+          check_status=0
+          AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
+            python3 "${toolkit_dir}/scripts/check_runtime_credentials.py" \
+              "$AWS_CREDENTIAL_SERVER_AUDIT" \
+              "$unchecked_summary" ||
+            check_status="$?"
+          if [[ "$check_status" -eq 1 ]]; then
+            echo "credential-check=credential-found" >> "$GITHUB_OUTPUT"
+            exit 1
+          elif [[ "$check_status" -ne 0 ]]; then
+            echo "credential-check=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          mv "$unchecked_summary" "${summary_dir}/raw-summary.txt"
+
+      - name: Fail on a failed credential check
+        if: always() && steps.generate.outputs.credential-check != ''
+        env:
+          CREDENTIAL_CHECK: ${{ steps.generate.outputs.credential-check }}
+        run: |
+          if [[ "$CREDENTIAL_CHECK" == "credential-found" ]]; then
+            echo "::error::The model summary contained a runtime credential and was discarded."
+          else
+            echo "::error::The credential check could not run, so the model summary was discarded."
+          fi
+          exit 1
 
       - name: Finalize notification summary
         if: always()
