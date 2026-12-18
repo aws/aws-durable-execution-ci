@@ -1,0 +1,1 @@
+{"finding_digest":"0b99fd67719a1bf4ca3da0e71d331ac13ce92c85b5566026146a1cae21a815c7","finding_id":"arf_v1_bom72z3rtin7jsr5udtr2my2ye","identity_key":"workflows/issue-triage.yml::classify-cleanup-trap::exit-status-not-propagated","pull_request_number":98,"repository":{"full_name":"aws/aws-durable-execution-ci","id":1316519892},"reviewer":"claude","schema_version":1}
