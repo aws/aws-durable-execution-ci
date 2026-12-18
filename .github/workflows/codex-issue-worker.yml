@@ -311,34 +311,36 @@ jobs:
 
           codex_bin="$(command -v codex)"
           output_parent="${RUNNER_TEMP}/codex-implementation-output"
-          sudo install \
-            -d \
-            -m 711 \
-            -o root \
-            -g root \
-            "$output_parent"
           output_dir="${output_parent}/result"
-          sudo install \
-            -d \
-            -m 750 \
-            -o root \
-            -g codex-implement \
-            "$output_dir"
           output_file="${output_dir}/result.json"
+          result_file="${RUNNER_TEMP}/codex-implementation-result.json"
           output_schema="${output_dir}/schema.json"
           prompt_file="${RUNNER_TEMP}/codex-implementation-prompt.md"
           trusted_instructions="${RUNNER_TEMP}/codex-trusted-instructions.json"
           credential_proxy_dir="${RUNNER_TEMP}/codex-credential-proxy"
           trusted_prompt="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation.md"
           trusted_schema="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation-schema.json"
+          worker_permissions=(
+            --config 'permissions.worker.filesystem={":root"="read",":workspace_roots"="write"}'
+            --config 'permissions.worker.network.enabled=false'
+          )
           # shellcheck source=/dev/null
           source "$TOOLKIT_PATH/scripts/start_aws_credential_server.sh"
           cleanup() {
-            stop_aws_credential_server
-            rm -rf "$credential_proxy_dir"
-            sudo rm -rf "$output_parent"
+            local status=0
+            discard_model_launch || status=1
+            stop_aws_credential_server || status=1
+            sudo rm -rf -- "$output_parent" || status=1
+            return "$status"
           }
           trap cleanup EXIT
+          start_aws_credential_server \
+            "$credential_proxy_dir" \
+            codex-implement \
+            "$codex_bin" \
+            "$GITHUB_WORKSPACE" \
+            "${worker_permissions[@]}" \
+            --permission-profile worker
 
           python3 \
             "$TOOLKIT_PATH/scripts/codex_issue_implementation.py" \
@@ -346,6 +348,14 @@ jobs:
             "${RUNNER_TEMP}/codex-implementation-state.json" \
             "$trusted_instructions" \
             "$GITHUB_WORKSPACE"
+
+          model_log="${AWS_CREDENTIAL_SERVER_DIR}/codex.log"
+          validation_log="${AWS_CREDENTIAL_SERVER_DIR}/implementation-validation.log"
+          raw_result="${AWS_CREDENTIAL_SERVER_DIR}/result.json"
+          install -m 600 /dev/null "$model_log"
+          rm -f "$result_file"
+          sudo install -d -m 711 -o root -g root "$output_parent"
+          sudo install -d -m 750 -o root -g codex-implement "$output_dir"
 
           {
             cat "$trusted_prompt"
@@ -371,20 +381,7 @@ jobs:
             /dev/null \
             "$output_file"
 
-          # Only the credential server holds the AWS keys. Codex and its
-          # sandboxed tools get its loopback URI and token, and the sandbox
-          # must not reach it.
-          start_aws_credential_server \
-            "$credential_proxy_dir" \
-            codex-implement \
-            "$codex_bin" \
-            "$GITHUB_WORKSPACE" \
-            --config 'sandbox_workspace_write.network_access=false' \
-            --permission-profile :workspace
-
-          # The runner intentionally opens stdin before sudo changes users.
-          # shellcheck disable=SC2024
-          sudo -u codex-implement -- env -i \
+          prepare_model_launch codex-implement \
             AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
             AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
             AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
@@ -397,74 +394,120 @@ jobs:
             LOGNAME=codex-implement \
             PATH="$PATH" \
             SHELL=/bin/bash \
-            USER=codex-implement \
-            /usr/bin/timeout \
-            --signal=TERM \
-            --kill-after=30s \
-            2h \
-            "$codex_bin" \
-            --ask-for-approval never \
-            --sandbox workspace-write \
-            --disable apps \
-            --disable browser_use \
-            --disable computer_use \
-            --disable hooks \
-            --disable image_generation \
-            --disable multi_agent \
-            --disable plugins \
-            --disable view_image \
-            --strict-config \
-            --model "$CODEX_MODEL" \
-            --config \
-              "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"" \
-            --config 'model_provider="amazon-bedrock"' \
-            --config 'web_search="disabled"' \
-            --config 'project_doc_max_bytes=0' \
-            --config 'allow_login_shell=false' \
-            --config 'history.persistence="none"' \
-            --config 'sandbox_workspace_write.network_access=false' \
-            --config 'sandbox_workspace_write.exclude_slash_tmp=true' \
-            --config \
-              'sandbox_workspace_write.exclude_tmpdir_env_var=true' \
-            --config 'shell_environment_policy.inherit="core"' \
-            --config \
-              'shell_environment_policy.set={HOME="/home/codex-implement",GIT_OPTIONAL_LOCKS="0"}' \
-            --config \
-              'shell_environment_policy.exclude=["AWS_*","GH_*","GITHUB_*"]' \
-            exec \
-            --ignore-user-config \
-            --ignore-rules \
-            --cd "$GITHUB_WORKSPACE" \
-            --output-last-message "$output_file" \
-            --output-schema "$output_schema" \
-            --color never \
-            --ephemeral \
-            - < "$prompt_file"
+            USER=codex-implement
 
-          sudo install \
-            -m 600 \
-            -o "$(id -un)" \
-            -g "$(id -gn)" \
-            "$output_file" \
-            "${RUNNER_TEMP}/codex-implementation-result.json"
+          model_status=0
+          {
+            run_codex_model \
+              /usr/bin/timeout \
+              --signal=TERM \
+              --kill-after=30s \
+              2h \
+              "$codex_bin" \
+              --ask-for-approval never \
+              "${worker_permissions[@]}" \
+              --config 'default_permissions="worker"' \
+              --disable apps \
+              --disable browser_use \
+              --disable computer_use \
+              --disable hooks \
+              --disable image_generation \
+              --disable multi_agent \
+              --disable plugins \
+              --disable view_image \
+              --strict-config \
+              --model "$CODEX_MODEL" \
+              --config \
+                "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"" \
+              --config 'model_provider="amazon-bedrock"' \
+              --config 'web_search="disabled"' \
+              --config 'project_doc_max_bytes=0' \
+              --config 'allow_login_shell=false' \
+              --config 'history.persistence="none"' \
+              --config 'shell_environment_policy.inherit="core"' \
+              --config \
+                'shell_environment_policy.set={HOME="/home/codex-implement",GIT_OPTIONAL_LOCKS="0"}' \
+              --config \
+                'shell_environment_policy.exclude=["AWS_*","GH_*","GITHUB_*"]' \
+              exec \
+              --ignore-user-config \
+              --ignore-rules \
+              --cd "$GITHUB_WORKSPACE" \
+              --output-last-message "$output_file" \
+              --output-schema "$output_schema" \
+              --color never \
+              --ephemeral \
+              - || model_status=$?
+          } > "$model_log" 2>&1 < "$prompt_file" || {
+            echo "::error::Codex input or log could not be opened."
+            exit 1
+          }
+          attempt_failed=0
+          if ! discard_model_launch; then
+            echo "::error::Codex launch environment could not be removed."
+            attempt_failed=1
+          fi
+          if [[ "$model_status" -ne 0 && "$model_status" -ne 3 ]]; then
+            echo "::error::Codex could not be launched."
+            attempt_failed=1
+          fi
 
-          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
+          checked_files=("$model_log")
+          copy_status=0
+          copy_model_output codex-implement "$output_file" "$raw_result" || copy_status=$?
+          if [[ "$copy_status" -eq 0 ]]; then
+            checked_files+=("$raw_result")
+          elif [[ "$copy_status" -ne 3 ]]; then
+            echo "::error::Codex output could not be copied for the runtime credential check."
+            attempt_failed=1
+          fi
+          if ! check_model_output "${checked_files[@]}" >/dev/null 2>&1; then
+            echo "::error::Codex output failed the runtime credential check."
+            exit 1
+          fi
+          if [[ "$attempt_failed" -ne 0 ]]; then
+            exit 1
+          fi
+          if [[ "$model_status" -ne 0 ]]; then
+            echo "::error::Codex implementation attempt failed."
+            exit "$model_status"
+          fi
+          install -m 600 "$raw_result" "$result_file"
+
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          sudo chown -R "${runner_uid}:${runner_gid}" "$GITHUB_WORKSPACE"
           sudo chmod -R u+rwX,go-rwx "$GITHUB_WORKSPACE"
 
           export AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
           export CODEX_CREDENTIAL_PROXY_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
           export CODEX_RUNTIME_CREDENTIALS_PATH="$AWS_CREDENTIAL_SERVER_AUDIT"
+          install -m 600 /dev/null "$validation_log"
+          validation_status=0
           python3 "$TOOLKIT_PATH/scripts/codex_issue_implementation.py" \
             validate-model \
-            "${RUNNER_TEMP}/codex-implementation-result.json" \
+            "$result_file" \
             "${RUNNER_TEMP}/codex-implementation-state.json" \
             "${RUNNER_TEMP}/codex-implementation-artifact.json" \
             "${RUNNER_TEMP}/codex-implementation.patch" \
-            "$GITHUB_WORKSPACE"
+            "$GITHUB_WORKSPACE" > "$validation_log" 2>&1 || validation_status=$?
+          if [[ "$validation_status" -ne 0 ]]; then
+            if [[ "$validation_status" -eq 3 ]]; then
+              echo '::error title=Workflow changes are not allowed::Codex generated changes under .github/workflows,' \
+                'but workflow changes are not allowed for this request. Post a new' \
+                "\`/ai implement --allow-workflow-changes\` comment on the issue, or set" \
+                "the reusable workflow input \`allow-workflow-changes: true\`, then retry."
+            else
+              echo "::error::Codex implementation failed validation."
+            fi
+            rm -f "$result_file"
+            exit 1
+          fi
           unset \
             AWS_CONTAINER_AUTHORIZATION_TOKEN \
             CODEX_CREDENTIAL_PROXY_TOKEN \
             CODEX_RUNTIME_CREDENTIALS_PATH
+          echo "Codex implementation passed validation."
 
       - name: Upload validated publication bundle
         if: >-

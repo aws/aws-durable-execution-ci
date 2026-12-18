@@ -698,7 +698,8 @@ class IssueTriageWorkflowTest(unittest.TestCase):
                 self.assertIn(expected, classify)
 
         self.assertNotIn('--cd "$GITHUB_WORKSPACE"', classify)
-        self.assertIn('"$trusted_prompt" < "$context_file"', classify)
+        self.assertIn('"$trusted_prompt" || model_status=$?', classify)
+        self.assertIn('} > "$model_log" 2>&1 < "$context_file"', classify)
         self.assertIn('chmod o-rwx "$GITHUB_WORKSPACE"', TRIAGE_USER_SCRIPT)
         self.assertIn('test -r "$protected_path"', TRIAGE_USER_SCRIPT)
         self.assertIn(
@@ -718,8 +719,9 @@ class IssueTriageWorkflowTest(unittest.TestCase):
         classify = job_block(WORKFLOW, "classify")
         configure = step_block(classify, "Configure AWS credentials for Codex")
         model = step_block(classify, "Classify issue with Codex on Amazon Bedrock")
-        start = model.index("start_aws_credential_server \\\n")
-        codex = model.index("sudo -u codex-triage -- env -i \\\n")
+        start = model.index('start_aws_credential_server "${RUNNER_TEMP}/codex-triage-credential-server"')
+        probe = model.index("check_aws_credential_server_unreachable \\\n")
+        codex = model.index("prepare_model_launch codex-triage \\\n")
         invocation = model[codex:model.index("--ephemeral", codex)]
 
         self.assertIn("output-credentials: true", configure)
@@ -756,15 +758,16 @@ class IssueTriageWorkflowTest(unittest.TestCase):
             model,
         )
         self.assertIn(
-            "start_aws_credential_server \\\n"
-            '            "${RUNNER_TEMP}/codex-triage-credential-server" \\\n'
+            "check_aws_credential_server_unreachable \\\n"
             "            codex-triage \\\n"
             '            "$codex_bin" \\\n'
             '            "$output_dir" \\\n'
             "            --permission-profile :read-only\n",
             model,
         )
-        self.assertLess(start, codex)
+        self.assertLess(start, probe)
+        self.assertLess(probe, codex)
+        self.assertIn('run_codex_model \\', invocation)
         self.assertIn("--sandbox read-only", invocation)
         self.assertIn(
             'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
@@ -786,21 +789,31 @@ class IssueTriageWorkflowTest(unittest.TestCase):
         classify = job_block(WORKFLOW, "classify")
         steps = re.findall(r"(?m)^      - name: (.+)$", classify)
         model = step_block(classify, "Classify issue with Codex on Amazon Bedrock")
-        check = model.index("scripts/check_runtime_credentials.py")
+        attempt = model.split("for attempt in 1 2; do\n", 1)[1].split("\n          done", 1)[0]
+        capture = attempt.index('> "$model_log" 2>&1 < "$context_file"')
+        discard = attempt.index("discard_model_launch")
+        copy = attempt.index('"$output_file" "$raw_result"')
+        check = attempt.index('check_model_output "${checked_files[@]}" >/dev/null 2>&1')
+        validate = attempt.index('issue_triage.py" validate')
 
         self.assertEqual(
             steps.index("Classify issue with Codex on Amazon Bedrock") + 1,
             steps.index("Upload issue triage result"),
         )
-        self.assertGreater(check, model.rindex("issue_triage.py\" validate"))
-        self.assertIn(
-            'python3 "$toolkit_dir/scripts/check_runtime_credentials.py" \\\n'
-            '              "$AWS_CREDENTIAL_SERVER_AUDIT" \\\n'
-            '              "$raw_result" \\\n'
-            '              "$validated_file"\n',
-            model,
-        )
-        self.assertIn('rm -f "$raw_result" "$validated_file"', model[check:])
+        self.assertIn('model_log="${AWS_CREDENTIAL_SERVER_DIR}/codex.log"', model)
+        self.assertIn("stop_aws_credential_server", model)
+        self.assertNotIn('cat "$model_log"', model)
+        self.assertIn("discard_model_launch || status=1", model)
+        self.assertLess(capture, discard)
+        self.assertLess(discard, copy)
+        self.assertLess(copy, check)
+        self.assertLess(check, attempt.index("exit 1", check))
+        self.assertLess(attempt.index("exit 1", check), validate)
+        self.assertIn('"$validated_file" > "$validation_log" 2>&1', attempt[validate:])
+        self.assertIn('checked_files=("$model_log")', attempt)
+        self.assertIn('checked_files+=("$raw_result")', attempt)
+        final_check = model.index('check_model_output "$raw_result" "$validated_file"')
+        self.assertIn('rm -f "$validated_file"', model[final_check:])
 
     def test_output_schema_is_generated_from_allowed_labels(self):
         classify = job_block(WORKFLOW, "classify")
