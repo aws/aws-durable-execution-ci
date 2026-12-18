@@ -5422,7 +5422,7 @@ class ValidationPolicyTest(unittest.TestCase):
             "validate_model_command",
             side_effect=error,
         ), redirect_stderr(stderr):
-            self.assertEqual(IMPLEMENTATION.main(), 1)
+            self.assertEqual(IMPLEMENTATION.main(), 3)
 
         self.assertEqual(
             stderr.getvalue(),
@@ -6011,7 +6011,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         assert reconcile is not None and model is not None
         self.assertIn("timeout-minutes: 140", reconcile.group(1))
-        self.assertIn("\n            2h \\\n", model.group(1))
+        self.assertIn("\n              2h \\\n", model.group(1))
         self.assertIn(
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
             CREDENTIAL_SERVER_SCRIPT,
@@ -6171,7 +6171,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("implementation-label", WORKER_WORKFLOW)
         self.assertNotIn("IMPLEMENTATION_LABEL", WORKER_WORKFLOW)
 
-    def test_model_step_has_no_github_token_and_uses_workspace_sandbox(self):
+    def test_model_step_has_no_github_token_and_uses_worker_permissions(self):
         model = re.search(
             r"(?ms)^      - name: Implement current issue work with Codex\n"
             r"(.*?)(?=^      - name:|\Z)",
@@ -6184,14 +6184,16 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("CODEX_PUBLISH_ACTOR", block)
         self.assertNotIn("GH_TOKEN", block)
         self.assertNotIn("GITHUB_TOKEN", block)
-        self.assertIn("--sandbox workspace-write", block)
+        self.assertNotIn("--sandbox workspace-write", block)
+        self.assertNotIn("sandbox_workspace_write.", block)
+        self.assertIn("--config 'default_permissions=\"worker\"'", block)
         self.assertIn("shell_environment_policy.inherit=\"core\"", block)
         self.assertIn(
-            "sandbox_workspace_write.network_access=false",
+            'permissions.worker.filesystem={":root"="read",":workspace_roots"="write"}',
             block,
         )
         self.assertIn(
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "permissions.worker.network.enabled=false",
             block,
         )
         self.assertIn("GIT_OPTIONAL_LOCKS=0", block)
@@ -6218,25 +6220,19 @@ class WorkflowPolicyTest(unittest.TestCase):
             "            codex-implement \\\n"
             '            "$codex_bin" \\\n'
             '            "$GITHUB_WORKSPACE" \\\n'
-            "            --config 'sandbox_workspace_write.network_access=false' \\\n"
-            "            --permission-profile :workspace\n"
+            '            "${worker_permissions[@]}" \\\n'
+            "            --permission-profile worker\n"
         )
         self.assertIn(start, block)
-        self.assertLess(block.index("trap cleanup EXIT"), block.index(start))
-        self.assertIn("            stop_aws_credential_server\n", block)
+        self.assertIn(f"trap cleanup EXIT\n          {start}", block)
+        self.assertLess(block.index(start), block.index("            trusted-instructions \\\n"))
+        self.assertLess(block.index(start), block.index("sudo install"))
+        self.assertIn("            stop_aws_credential_server || status=1\n", block)
         self.assertNotIn("serve_aws_credentials.py", block)
-        self.assertEqual(block.count("--permission-profile :workspace"), 1)
+        self.assertEqual(block.count("--permission-profile worker"), 1)
         self.assertEqual(block.count('--cd "$GITHUB_WORKSPACE"'), 1)
-        self.assertEqual(
-            block.count(
-                "sandbox_workspace_write.network_access=false"
-            ),
-            2,
-        )
-        self.assertIn("sudo -u codex-implement -- env -i", block)
-        model_command_start = block.rindex(
-            "sudo -u codex-implement -- env -i"
-        )
+        self.assertEqual(block.count('"${worker_permissions[@]}"'), 2)
+        model_command_start = block.index("prepare_model_launch codex-implement")
         self.assertLess(block.index(start), model_command_start)
         model_command = block[
             model_command_start:
@@ -6246,6 +6242,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", model_command)
         self.assertNotIn("AWS_SESSION_TOKEN", model_command)
         self.assertNotIn("ACTIONS_ID_TOKEN_REQUEST", model_command)
+        self.assertIn('run_codex_model \\', model_command)
         self.assertIn("--disable multi_agent", block)
         self.assertIn("--ignore-rules", block)
         self.assertIn("project_doc_max_bytes=0", block)
@@ -6254,6 +6251,30 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("-o root", block)
         self.assertIn("-m 440", block)
         self.assertIn("/dev/null", block)
+
+    def test_worker_checks_model_output_before_validating_and_removes_invalid_result(self):
+        block = WORKER_WORKFLOW.split("- name: Implement current issue work with Codex", 1)[1].split(
+            "- name: Upload validated publication bundle", 1
+        )[0]
+        self.assertIn('model_log="${AWS_CREDENTIAL_SERVER_DIR}/codex.log"', block)
+        self.assertIn('result_file="${RUNNER_TEMP}/codex-implementation-result.json"', block)
+        self.assertIn('checked_files=("$model_log")', block)
+        self.assertIn('checked_files+=("$raw_result")', block)
+        captured = block.index('> "$model_log" 2>&1 < "$prompt_file"')
+        discarded = block.index("if ! discard_model_launch; then", captured)
+        copied = block.index('"$output_file" "$raw_result"')
+        checked = block.index('check_model_output "${checked_files[@]}" >/dev/null 2>&1')
+        validated = block.index("validate-model")
+        self.assertNotIn('cat "$model_log"', block)
+        self.assertIn("discard_model_launch || status=1", block)
+        self.assertLess(captured, discarded)
+        self.assertLess(discarded, copied)
+        self.assertLess(copied, checked)
+        self.assertLess(checked, block.index("exit 1", checked))
+        self.assertLess(block.index("exit 1", checked), validated)
+        self.assertIn('export CODEX_RUNTIME_CREDENTIALS_PATH="$AWS_CREDENTIAL_SERVER_AUDIT"', block)
+        self.assertIn('"$GITHUB_WORKSPACE" > "$validation_log" 2>&1', block[validated:])
+        self.assertIn('rm -f "$result_file"\n            exit 1', block[validated:])
 
     def test_publication_revalidates_after_model_execution(self):
         self.assertLess(

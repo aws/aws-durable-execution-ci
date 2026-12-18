@@ -231,17 +231,18 @@ jobs:
 
           codex_bin="$(command -v codex)"
           toolkit_dir="${GITHUB_WORKSPACE}/.ai-review-toolkit"
-          output_dir="$(
-            sudo -u codex-review mktemp -d -t codex-review.XXXXXX
-          )"
-          output_file="${output_dir}/review.json"
           output_schema="${toolkit_dir}/.github/prompts/ai-pr-review-schema.json"
           review_file="${RUNNER_TEMP}/codex-review.json"
           # shellcheck source=/dev/null
           source "${toolkit_dir}/scripts/start_aws_credential_server.sh"
           cleanup() {
-            stop_aws_credential_server
-            sudo rm -rf "$output_dir"
+            local status=0
+            discard_model_launch || status=1
+            stop_aws_credential_server || status=1
+            if [[ -n "${output_dir:-}" ]]; then
+              sudo rm -rf -- "$output_dir" || status=1
+            fi
+            return "$status"
           }
           trap cleanup EXIT
 
@@ -259,14 +260,20 @@ jobs:
             "$GITHUB_WORKSPACE" \
             --permission-profile :read-only
 
+          output_dir="$(
+            sudo -u codex-review mktemp -d -t codex-review.XXXXXX
+          )"
+          output_file="${output_dir}/review.json"
+          model_log="${AWS_CREDENTIAL_SERVER_DIR}/codex.log"
+          raw_review="${AWS_CREDENTIAL_SERVER_DIR}/review.json"
+          install -m 600 /dev/null "$model_log"
+          rm -f "$review_file"
           review_ready=false
           for attempt in 1 2; do
             sudo -u codex-review -- rm -f "$output_file"
+            rm -f "$raw_review"
 
-            # The model receives only this allowlist. `env -i` makes that true
-            # regardless of the runner image's sudo env_reset/env_keep policy.
-            # Keep enough of the job budget for a complete second attempt.
-            if sudo -u codex-review -- env -i \
+            prepare_model_launch codex-review \
               AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
               AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
               AWS_REGION="$AWS_REGION" \
@@ -278,32 +285,68 @@ jobs:
               LOGNAME=codex-review \
               PATH="$PATH" \
               SHELL=/bin/bash \
-              USER=codex-review \
-              /usr/bin/timeout \
-              --signal=TERM \
-              --kill-after=30s \
-              20m \
-              "$codex_bin" exec \
-              --skip-git-repo-check \
-              --cd "$GITHUB_WORKSPACE" \
-              --output-last-message "$output_file" \
-              --output-schema "$output_schema" \
-              --color never \
-              --model "$CODEX_MODEL" \
-              --config "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"" \
-              --config 'model_provider="amazon-bedrock"' \
-              --config 'default_permissions=":read-only"' \
-              --config 'shell_environment_policy.inherit="core"' \
-              --config \
-                'shell_environment_policy.exclude=["AWS_*","GH_*","GITHUB_*"]' \
-              --ephemeral < "$REVIEW_PROMPT_PATH"
-            then
-              if sudo -u codex-review -- jq -se '
+              USER=codex-review
+
+            # Keep enough of the job budget for a complete second attempt.
+            model_status=0
+            {
+              run_codex_model \
+                /usr/bin/timeout \
+                --signal=TERM \
+                --kill-after=30s \
+                20m \
+                "$codex_bin" exec \
+                --skip-git-repo-check \
+                --cd "$GITHUB_WORKSPACE" \
+                --output-last-message "$output_file" \
+                --output-schema "$output_schema" \
+                --color never \
+                --model "$CODEX_MODEL" \
+                --config "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"" \
+                --config 'model_provider="amazon-bedrock"' \
+                --config 'default_permissions=":read-only"' \
+                --config 'shell_environment_policy.inherit="core"' \
+                --config \
+                  'shell_environment_policy.exclude=["AWS_*","GH_*","GITHUB_*"]' \
+                --ephemeral || model_status=$?
+            } > "$model_log" 2>&1 < "$REVIEW_PROMPT_PATH" || {
+              echo "::error::Codex input or log could not be opened."
+              exit 1
+            }
+            attempt_failed=0
+            if ! discard_model_launch; then
+              echo "::error::Codex launch environment could not be removed."
+              attempt_failed=1
+            fi
+            if [[ "$model_status" -ne 0 && "$model_status" -ne 3 ]]; then
+              echo "::error::Codex could not be launched."
+              attempt_failed=1
+            fi
+
+            checked_files=("$model_log")
+            copy_status=0
+            copy_model_output codex-review "$output_file" "$raw_review" || copy_status=$?
+            if [[ "$copy_status" -eq 0 ]]; then
+              checked_files+=("$raw_review")
+            elif [[ "$copy_status" -ne 3 ]]; then
+              echo "::error::Codex output could not be copied for the runtime credential check."
+              attempt_failed=1
+            fi
+            if ! check_model_output "${checked_files[@]}" >/dev/null 2>&1; then
+              echo "::error::Codex output failed the runtime credential check."
+              exit 1
+            fi
+            if [[ "$attempt_failed" -ne 0 ]]; then
+              exit 1
+            fi
+            if [[ "$model_status" -eq 0 ]]; then
+              if [[ -f "$raw_review" ]] && jq -se '
                 length == 1 and
                 (
                   .[0] |
                   type == "object" and
                   keys == ["comments", "summary"] and
+                  all(.. | strings, (objects | keys_unsorted[]); all(explode[]; . != 0)) and
                   (
                     .summary |
                     type == "string" and
@@ -311,7 +354,7 @@ jobs:
                     test("[^[:space:]]")
                   )
                 )
-              ' "$output_file" > /dev/null
+              ' "$raw_review" >/dev/null 2>&1
               then
                 review_ready=true
                 break
@@ -328,23 +371,21 @@ jobs:
             exit 1
           fi
 
-          sudo install \
-            -m 600 \
-            -o "$(id -un)" \
-            -g "$(id -gn)" \
-            "$output_file" \
-            "$review_file"
+          install -m 600 /dev/null "$review_file"
+          if ! jq -c . "$raw_review" > "$review_file" 2>/dev/null; then
+            rm -f "$review_file"
+            echo "::error::Codex review could not be written as JSON."
+            exit 1
+          fi
 
           # Nothing Codex wrote leaves the job if it holds an issued
           # credential or the server token.
-          if ! AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
-            python3 "${toolkit_dir}/scripts/check_runtime_credentials.py" \
-              "$AWS_CREDENTIAL_SERVER_AUDIT" \
-              "$review_file"
-          then
+          if ! check_model_output "$review_file" >/dev/null 2>&1; then
+            echo "::error::Codex output failed the runtime credential check."
             rm -f "$review_file"
             exit 1
           fi
+          echo "Codex returned a valid review."
 
       - name: Upload Codex review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

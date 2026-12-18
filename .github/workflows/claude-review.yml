@@ -87,6 +87,12 @@ jobs:
         }]}
 
     steps:
+      - name: Reject debug logging for Claude review
+        if: runner.debug == '1'
+        run: |
+          echo "::error::Claude review does not run with debug logging because the action writes its output to the debug log."
+          exit 1
+
       - name: Validate Claude review configuration
         id: review-config
         env:
@@ -139,6 +145,20 @@ jobs:
             .github/prompts
             scripts
           persist-credentials: false
+
+      - name: Prepare private Claude toolkit
+        id: claude-toolkit
+        run: |
+          set -euo pipefail
+
+          toolkit_dir="$(mktemp -d "${RUNNER_TEMP}/claude-review-toolkit.XXXXXX")"
+          install -m 700 \
+            .ai-review-toolkit/scripts/start_aws_credential_server.sh \
+            .ai-review-toolkit/scripts/serve_aws_credentials.py \
+            .ai-review-toolkit/scripts/check_runtime_credentials.py \
+            .ai-review-toolkit/scripts/run_claude_isolated.sh \
+            "$toolkit_dir/"
+          echo "path=$toolkit_dir" >> "$GITHUB_OUTPUT"
 
       - name: Resolve AI review prompt
         id: review-prompt
@@ -196,6 +216,7 @@ jobs:
       - name: Start AWS credential server for Claude
         id: credential-server
         env:
+          CLAUDE_TOOLKIT_DIR: ${{ steps.claude-toolkit.outputs.path }}
           AWS_ACCESS_KEY_ID: ${{ steps.aws-credentials.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-credentials.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws-credentials.outputs.aws-session-token }}
@@ -207,7 +228,7 @@ jobs:
           set -euo pipefail
 
           # shellcheck source=/dev/null
-          source .ai-review-toolkit/scripts/start_aws_credential_server.sh
+          source "${CLAUDE_TOOLKIT_DIR}/start_aws_credential_server.sh"
           # The stop step below runs only when this step wrote the server's
           # pid, so a failed start stops the server here.
           server_started=false
@@ -215,16 +236,22 @@ jobs:
           start_aws_credential_server "${RUNNER_TEMP}/claude-credential-server"
           {
             echo "pid=$AWS_CREDENTIAL_SERVER_PID"
+            echo "starttime=$AWS_CREDENTIAL_SERVER_STARTTIME"
             echo "uri=$AWS_CREDENTIAL_SERVER_URI"
             echo "token=$AWS_CREDENTIAL_SERVER_TOKEN"
             echo "audit=$AWS_CREDENTIAL_SERVER_AUDIT"
+            echo "dir=$AWS_CREDENTIAL_SERVER_DIR"
           } >> "$GITHUB_OUTPUT"
           server_started=true
+
+      - name: Clear Claude execution output
+        run: rm -f -- "${RUNNER_TEMP}/claude-execution-output.json"
 
       - name: Review pull request with Claude on Amazon Bedrock
         id: review
         uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         env:
+          ACTIONS_STEP_DEBUG: "false"
           AWS_CONTAINER_AUTHORIZATION_TOKEN: ${{ steps.credential-server.outputs.token }}
           AWS_CONTAINER_CREDENTIALS_FULL_URI: ${{ steps.credential-server.outputs.uri }}
           # The action refuses Bedrock unless these two are set. They are not
@@ -237,7 +264,7 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           use_bedrock: "true"
-          path_to_claude_code_executable: ${{ github.workspace }}/.ai-review-toolkit/scripts/run_claude_isolated.sh
+          path_to_claude_code_executable: ${{ steps.claude-toolkit.outputs.path }}/run_claude_isolated.sh
           # This also keeps the token out of the git remote configured by the action.
           allowed_non_write_users: ${{ github.actor }}
           allowed_bots: dependabot
@@ -249,33 +276,54 @@ jobs:
             --model ${{ steps.review-config.outputs.model }}
             --effort ${{ steps.review-config.outputs.reasoning_effort }}
             --bare
+            --no-session-persistence
             --tools "Read,Grep,Glob"
             --allowedTools "Read,Grep,Glob"
             --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"
             --json-schema '${{ steps.review-inputs.outputs.schema }}'
 
-      - name: Stop AWS credential server
+      - name: Save Claude review
         if: always() && steps.credential-server.outputs.pid != ''
         env:
-          CREDENTIAL_SERVER_PID: ${{ steps.credential-server.outputs.pid }}
-        run: kill "$CREDENTIAL_SERVER_PID" 2>/dev/null || true
-
-      - name: Save Claude review
-        env:
-          AWS_CONTAINER_AUTHORIZATION_TOKEN: ${{ steps.credential-server.outputs.token }}
-          CLAUDE_EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
-          CREDENTIAL_SERVER_AUDIT: ${{ steps.credential-server.outputs.audit }}
+          CLAUDE_TOOLKIT_DIR: ${{ steps.claude-toolkit.outputs.path }}
+          AWS_CREDENTIAL_SERVER_TOKEN: ${{ steps.credential-server.outputs.token }}
+          AWS_CREDENTIAL_SERVER_AUDIT: ${{ steps.credential-server.outputs.audit }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
         run: |
           set -euo pipefail
 
+          # shellcheck source=/dev/null
+          source "${CLAUDE_TOOLKIT_DIR}/start_aws_credential_server.sh"
+          execution_file="${RUNNER_TEMP}/claude-execution-output.json"
           review_file="${RUNNER_TEMP}/claude-review.json"
+          review_saved=false
+          cleanup() {
+            local status=$?
+            if [[ "$review_saved" != true ]]; then
+              rm -f -- "$review_file" || status=1
+            fi
+            rm -f -- "$execution_file" || status=1
+            exit "$status"
+          }
+          trap cleanup EXIT
 
-          if [[ ! -r "$CLAUDE_EXECUTION_FILE" ]]; then
+          if [[ "$REVIEW_OUTCOME" != success && ! -e "$execution_file" ]]; then
+            exit 0
+          fi
+          if [[ ! -r "$execution_file" ]]; then
             echo "::error::Claude execution output is not readable."
             exit 1
           fi
 
-          jq -e '
+          if ! check_model_output "$execution_file" >/dev/null 2>&1; then
+            echo "::error::Claude output failed the runtime credential check."
+            exit 1
+          fi
+          if [[ "$REVIEW_OUTCOME" != success ]]; then
+            exit 0
+          fi
+
+          if ! jq -e '
             [
               .[]
               | select(.type == "result" and has("structured_output"))
@@ -283,23 +331,59 @@ jobs:
             ] as $reviews
             | if (
                 ($reviews | length) == 1 and
-                ($reviews[0] | type == "object" and keys == ["comments", "summary"])
+                ($reviews[0] |
+                  type == "object" and keys == ["comments", "summary"] and
+                  all(.. | strings, (objects | keys_unsorted[]); all(explode[]; . != 0))
+                )
               ) then
                 $reviews[0]
             else
-              error("Claude returned invalid structured review output")
+                empty
             end
-          ' "$CLAUDE_EXECUTION_FILE" > "$review_file"
+          ' "$execution_file" > "$review_file" 2>/dev/null; then
+            echo "::error::Claude returned invalid structured review output."
+            exit 1
+          fi
 
           # Nothing Claude wrote leaves the job if it holds an issued
           # credential or the server token.
-          if ! python3 .ai-review-toolkit/scripts/check_runtime_credentials.py \
-            "$CREDENTIAL_SERVER_AUDIT" \
-            "$review_file"
-          then
-            rm -f "$review_file"
+          if ! check_model_output "$review_file" >/dev/null 2>&1; then
+            echo "::error::Claude output failed the runtime credential check."
             exit 1
           fi
+          review_saved=true
+
+      # The check above reads the server's audit file, so the server and its
+      # directory are removed only after it.
+      - name: Stop AWS credential server
+        if: always() && steps.credential-server.outputs.pid != ''
+        env:
+          CLAUDE_TOOLKIT_DIR: ${{ steps.claude-toolkit.outputs.path }}
+          CREDENTIAL_SERVER_DIR: ${{ steps.credential-server.outputs.dir }}
+          CREDENTIAL_SERVER_PID: ${{ steps.credential-server.outputs.pid }}
+          CREDENTIAL_SERVER_STARTTIME: ${{ steps.credential-server.outputs.starttime }}
+        run: |
+          set -euo pipefail
+
+          # shellcheck source=/dev/null
+          source "${CLAUDE_TOOLKIT_DIR}/start_aws_credential_server.sh"
+          status=0
+          rm -f -- "${RUNNER_TEMP}/claude-execution-output.json" || status=1
+          if ! launch_dir="$(model_launch_directory claude-review)"; then
+            echo "::error::Could not resolve the Claude launch directory."
+            status=1
+          elif [[ -L "$launch_dir" || ( -e "$launch_dir" && ! -d "$launch_dir" ) ]]; then
+            echo "::error::Claude launch directory is invalid."
+            status=1
+          elif [[ -d "$launch_dir" ]]; then
+            sudo -u claude-review -- find "$launch_dir" -maxdepth 1 -type f \
+              -user claude-review -name 'env.*' -delete || status=1
+          fi
+          stop_aws_credential_server \
+            "$CREDENTIAL_SERVER_PID" \
+            "$CREDENTIAL_SERVER_DIR" \
+            "$CREDENTIAL_SERVER_STARTTIME" || status=1
+          exit "$status"
 
       - name: Upload Claude review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
