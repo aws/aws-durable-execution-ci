@@ -19,7 +19,8 @@ from scripts.serve_aws_credentials import (
     CredentialAudit,
     RefreshingCredentialProvider,
     assume_role_with_web_identity,
-    normalize_expiration,
+    initial_credentials,
+    parse_expiration,
     request_github_oidc_token,
 )
 
@@ -28,6 +29,28 @@ SCRIPT = (
     Path(__file__).resolve().parents[1]
     / "scripts/serve_aws_credentials.py"
 )
+INTERPRETER = os.environ.get("MODEL_JOB_TEST_PYTHON", sys.executable)
+
+MOCK_STS = """
+import io
+import runpy
+import sys
+import urllib.request
+
+def urlopen(request, **kwargs):
+    if request.data is None:
+        return io.BytesIO(b'{"value":"test-oidc"}')
+    return io.BytesIO(b'''<Response><Credentials>
+      <AccessKeyId>ASIATESTACCESS</AccessKeyId>
+      <SecretAccessKey>test-secret</SecretAccessKey>
+      <SessionToken>test-session</SessionToken>
+      <Expiration>2099-08-22T06:30:00Z</Expiration>
+    </Credentials></Response>''')
+
+urllib.request.urlopen = urlopen
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 class FakeResponse(io.BytesIO):
@@ -50,15 +73,11 @@ class CredentialServerTest(unittest.TestCase):
                     "ACTIONS_ID_TOKEN_REQUEST_URL": (
                         "https://example.invalid/oidc"
                     ),
-                    "AWS_ACCESS_KEY_ID": "ASIATESTACCESS",
                     "AWS_REGION": "us-east-1",
                     "AWS_ROLE_ARN": (
                         "arn:aws:iam::123456789012:role/TestRole"
                     ),
                     "AWS_ROLE_SESSION_NAME": "codex-test-session",
-                    "AWS_SECRET_ACCESS_KEY": "test-secret",
-                    "AWS_SESSION_TOKEN": "test-session",
-                    "AWS_CREDENTIAL_EXPIRATION": '"2099-08-22T06:30:00Z"',
                     "CODEX_BEDROCK_SESSION_POLICY": (
                         '{"Version":"2012-10-17","Statement":[]}'
                     ),
@@ -67,7 +86,7 @@ class CredentialServerTest(unittest.TestCase):
             )
             process = subprocess.Popen(
                 [
-                    sys.executable,
+                    INTERPRETER, "-c", MOCK_STS,
                     str(SCRIPT),
                     str(ready_path),
                     str(audit_path),
@@ -340,9 +359,42 @@ class CredentialServerTest(unittest.TestCase):
         expiration = "2026-08-22T06:30:00Z"
 
         self.assertEqual(
-            normalize_expiration(expiration),
-            expiration,
+            parse_expiration(expiration),
+            datetime(2026, 8, 22, 6, 30, tzinfo=timezone.utc),
         )
+
+    def test_startup_retries_network_errors_and_5xx_only_twice(self):
+        failures = [
+            urllib.error.URLError("private network detail"),
+            urllib.error.HTTPError("https://example.invalid", 503, "status", {}, io.BytesIO()),
+            urllib.error.HTTPError("https://example.invalid", 429, "status", {}, io.BytesIO()),
+        ]
+        with patch("urllib.request.urlopen", side_effect=failures) as urlopen, patch(
+            "scripts.serve_aws_credentials.sleep",
+        ) as sleep:
+            with self.assertRaisesRegex(RuntimeError, "^failed to request a fresh GitHub OIDC token$"):
+                initial_credentials(lambda: request_github_oidc_token(
+                    "https://example.invalid/oidc", "request-token",
+                ))
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    def test_sts_throttling_retries_but_access_denial_does_not(self):
+        for code, expected_delays in (("Throttling", [1, 2]), ("AccessDenied", [])):
+            with self.subTest(code=code):
+                def deny(*args, **kwargs):
+                    body = f"<Error><Code>{code}</Code><Message>private detail</Message></Error>"
+                    raise urllib.error.HTTPError("https://example.invalid", 400, "status", {},
+                                                 io.BytesIO(body.encode()))
+
+                with patch("urllib.request.urlopen", side_effect=deny), patch(
+                    "scripts.serve_aws_credentials.sleep",
+                ) as sleep:
+                    with self.assertRaisesRegex(RuntimeError, "^failed to refresh AWS role credentials$"):
+                        initial_credentials(lambda: assume_role_with_web_identity(
+                            "us-east-1", "arn:aws:iam::123456789012:role/test", "test-role", "{}", "test-oidc",
+                        ))
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], expected_delays)
 
 
 if __name__ == "__main__":

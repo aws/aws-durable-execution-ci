@@ -60,9 +60,13 @@ jobs:
     environment: >-
       ${{ inputs['environment-name'] || 'ai-pr-review-runtime' }}
     timeout-minutes: 10
+    # Setup failures publish nothing unchecked. The reporting job below
+    # fails the workflow when the credential check itself fails.
     continue-on-error: true
     outputs:
       summary: ${{ steps.summary.outputs.summary }}
+      credential-check: ${{ steps.generate.outputs.credential-check }}
+      generate-outcome: ${{ steps.generate.outcome }}
     permissions:
       contents: read
       id-token: write
@@ -107,9 +111,9 @@ jobs:
             package-lock.json
             scripts/check_runtime_credentials.py
             scripts/install_codex_cli.sh
+            scripts/model_job.py
             scripts/prepare_ai_summary_user.sh
             scripts/serve_aws_credentials.py
-            scripts/start_aws_credential_server.sh
             scripts/summarize_notification.py
           sparse-checkout-cone-mode: false
           fetch-depth: 1
@@ -138,170 +142,46 @@ jobs:
           bash .notification-toolkit/scripts/install_codex_cli.sh
           .notification-toolkit
 
-      - name: Configure AWS credentials for Codex
-        if: env.BEDROCK_ROLE_ARN != ''
-        id: aws-credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ env.BEDROCK_ROLE_ARN }}
-          role-session-name: codex-notification-summary-${{ github.run_id }}
-          aws-region: ${{ inputs['region'] || 'us-east-1' }}
-          inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}
-          mask-aws-account-id: true
-          output-credentials: true
-          output-env-credentials: false
-
+      # Repositories without a Bedrock role use the event summary.
       - name: Generate concise notification summary
-        if: >-
-          env.BEDROCK_ROLE_ARN != '' &&
-          steps.aws-credentials.outcome == 'success'
+        if: env.BEDROCK_ROLE_ARN != ''
         id: generate
         continue-on-error: true
         env:
-          AWS_ACCESS_KEY_ID: ${{ steps.aws-credentials.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws-credentials.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws-credentials.outputs.aws-session-token }}
-          AWS_CREDENTIAL_EXPIRATION: ${{ steps.aws-credentials.outputs.aws-expiration }}
           AWS_REGION: ${{ inputs['region'] || 'us-east-1' }}
           AWS_DEFAULT_REGION: ${{ inputs['region'] || 'us-east-1' }}
           AWS_ROLE_ARN: ${{ env.BEDROCK_ROLE_ARN }}
           AWS_ROLE_SESSION_NAME: codex-notification-summary-${{ github.run_id }}
           SUMMARY_MODEL: ${{ steps.summary-config.outputs.model }}
-        run: |
-          set -euo pipefail
-
-          toolkit_dir="${GITHUB_WORKSPACE}/.notification-toolkit"
-          codex_bin="$(command -v codex)"
-          summary_dir="${RUNNER_TEMP}/notification-summary"
-          prompt_file="${summary_dir}/prompt.txt"
-          context_file="${summary_dir}/context.json"
-          output_dir="$(
-            sudo -u codex-summary mktemp -d -t codex-notification-summary.XXXXXX
-          )"
-          model_output="${output_dir}/summary.txt"
-          unchecked_summary="${summary_dir}/unchecked-summary.txt"
-          # shellcheck source=/dev/null
-          source "${toolkit_dir}/scripts/start_aws_credential_server.sh"
-          cleanup() {
-            stop_aws_credential_server
-            sudo rm -rf "$output_dir"
-            rm -f "$unchecked_summary"
-          }
-          trap cleanup EXIT
-
-          trusted_prompt="$(cat "$prompt_file")"
-          cd /tmp
-          for required in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION; do
-            : "${!required:?${required} is not set in the job environment}"
-          done
-
-          # Only the credential server holds the AWS keys. Codex gets its
-          # loopback URI and token, and the sandbox must not reach it.
-          start_aws_credential_server \
-            "${RUNNER_TEMP}/codex-summary-credential-server" \
-            codex-summary \
-            "$codex_bin" \
-            "$output_dir" \
-            --permission-profile :read-only
-
-          # The model receives only this allowlist. `env -i` makes that true
-          # regardless of the runner image's sudo env_reset/env_keep policy.
-          sudo -u codex-summary -- env -i \
-            AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
-            AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
-            AWS_REGION="$AWS_REGION" \
-            AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
-            AWS_EC2_METADATA_DISABLED=true \
-            CODEX_HOME=/home/codex-summary/.codex \
-            HOME=/home/codex-summary \
-            LANG=C.UTF-8 \
-            LOGNAME=codex-summary \
-            PATH="$PATH" \
-            SHELL=/bin/bash \
-            USER=codex-summary \
-            /usr/bin/timeout \
-            --signal=TERM \
-            --kill-after=15s \
-            2m \
-            "$codex_bin" \
-            --ask-for-approval never \
-            --sandbox read-only \
-            --disable apps \
-            --disable browser_use \
-            --disable computer_use \
-            --disable hooks \
-            --disable image_generation \
-            --disable multi_agent \
-            --disable plugins \
-            --disable shell_tool \
-            --disable unified_exec \
-            --disable view_image \
-            --strict-config \
-            --model "$SUMMARY_MODEL" \
-            --config 'model_reasoning_effort="low"' \
-            --config 'model_provider="amazon-bedrock"' \
-            --config 'default_permissions=":read-only"' \
-            --config 'web_search="disabled"' \
-            --config 'allow_login_shell=false' \
-            --config 'history.persistence="none"' \
-            --config 'shell_environment_policy.inherit="none"' \
-            exec \
-            --ignore-user-config \
-            --ignore-rules \
-            --skip-git-repo-check \
-            --cd "$output_dir" \
-            --output-last-message "$model_output" \
-            --color never \
-            --ephemeral \
-            "$trusted_prompt" < "$context_file"
-
-          sudo install \
-            -m 600 \
-            -o "$(id -un)" \
-            -g "$(id -gn)" \
-            "$model_output" \
-            "$unchecked_summary"
-
-          # Nothing Codex wrote leaves the job if it holds an issued
-          # credential or the server token. Without raw-summary.txt the
-          # finalize step sends the fallback summary, which Codex did not
-          # write. The check exits 1 when it finds a credential and 2 when
-          # it cannot run, and either way discards the summary.
-          check_status=0
-          AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
-            python3 "${toolkit_dir}/scripts/check_runtime_credentials.py" \
-              "$AWS_CREDENTIAL_SERVER_AUDIT" \
-              "$unchecked_summary" ||
-            check_status="$?"
-          if [[ "$check_status" -eq 1 ]]; then
-            echo "credential-check=credential-found" >> "$GITHUB_OUTPUT"
-            exit 1
-          elif [[ "$check_status" -ne 0 ]]; then
-            echo "credential-check=failed" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-          mv "$unchecked_summary" "${summary_dir}/raw-summary.txt"
-
-      - name: Fail on a failed credential check
-        if: always() && steps.generate.outputs.credential-check != ''
-        env:
-          CREDENTIAL_CHECK: ${{ steps.generate.outputs.credential-check }}
-        run: |
-          if [[ "$CREDENTIAL_CHECK" == "credential-found" ]]; then
-            echo "::error::The model summary contained a runtime credential and was discarded."
-          else
-            echo "::error::The credential check could not run, so the model summary was discarded."
-          fi
-          exit 1
+        run: exec python3 .notification-toolkit/scripts/model_job.py notify
 
       - name: Finalize notification summary
         if: always()
         id: summary
-        run: >-
-          python3
-          .notification-toolkit/scripts/summarize_notification.py
-          finalize
-          "${RUNNER_TEMP}/notification-summary/raw-summary.txt"
+        env:
+          GENERATE_OUTCOME: ${{ steps.generate.outcome }}
+        run: exec python3 .notification-toolkit/scripts/model_job.py notify-finalize
+
+  check-summary-credentials:
+    name: Report notification credential check failure
+    needs: summarize
+    if: >-
+      always() && (needs.summarize.outputs.generate-outcome == 'failure' ||
+      needs.summarize.outputs.generate-outcome == 'cancelled')
+    runs-on: ${{ inputs['runs-on'] || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail on a failed credential check
+        env:
+          CREDENTIAL_CHECK: ${{ needs.summarize.outputs.credential-check }}
+        run: |
+          if [[ "$CREDENTIAL_CHECK" == "credential-found" ]]; then
+            echo "::error::The model summary contained a runtime credential and was discarded."
+          else
+            echo "::error::The credential check could not run to completion, so the model summary was discarded."
+          fi
+          exit 1
 
   notify-pr:
     name: Notify Slack - Pull Requests
