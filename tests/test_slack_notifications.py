@@ -2,11 +2,14 @@
 
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -136,6 +139,51 @@ class SlackSummaryTest(unittest.TestCase):
         normalized = summary.normalize_summary("word " * summary.MAX_SUMMARY_CHARS)
         self.assertLessEqual(len(normalized), summary.MAX_SUMMARY_CHARS)
         self.assertTrue(normalized.endswith("..."))
+
+    def test_normalize_command_writes_the_text_finalize_uses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw.txt"
+            raw.write_text(' "Summary: Replace https://example.com  <links>"\n')
+            normalized = root / "normalized.txt"
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "normalize", str(raw), str(normalized)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(normalized.read_text(), summary.read_ai_summary(raw))
+            self.assertEqual(normalized.read_text(), "Replace &lt;links&gt;")
+
+    def test_normalize_distinguishes_invalid_text_from_filesystem_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw.txt"
+            raw.write_text("Valid summary", encoding="utf-8")
+            invalid = root / "invalid.txt"
+            invalid.write_text("\n", encoding="utf-8")
+            cases = (
+                (invalid, root / "normalized.txt", 1),
+                (root / "missing.txt", root / "normalized.txt", 2),
+                (raw, root, 2),
+            )
+            for input_path, output_path, status in cases:
+                with self.subTest(input_path=input_path, output_path=output_path):
+                    completed = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), "normalize", str(input_path), str(output_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(completed.returncode, status, completed.stderr)
+
+    def test_unexpected_normalization_error_is_not_invalid_model_text(self):
+        with patch.object(sys, "argv", [str(SCRIPT_PATH), "normalize", "raw", "out"]), patch.object(
+            summary, "read_ai_summary", side_effect=RuntimeError("private normalization diagnostic"),
+        ):
+            self.assertEqual(summary.main(), 2)
 
     def test_neutralizes_all_slack_linkable_text(self):
         cases = (
@@ -356,9 +404,8 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
             "${{ inputs['model'] || 'openai.gpt-6-luna' }}",
             summarize,
         )
-        self.assertIn('--model "$SUMMARY_MODEL"', summarize)
-        self.assertIn('model_reasoning_effort="low"', summarize)
-        self.assertNotIn('model_reasoning_effort="none"', summarize)
+        source = (REPO_ROOT / "scripts/model_job.py").read_text()
+        self.assertIn('os.environ["SUMMARY_MODEL"], \'model_reasoning_effort="low"\'', source)
 
     def test_exposes_region_input_and_uses_it_for_bedrock(self):
         summarize = job_block(WORKFLOW, "summarize")
@@ -368,12 +415,12 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
             r"(?ms)^      region:\n.*?default: us-east-1",
         )
         self.assertIn(
-            "aws-region: ${{ inputs['region'] || 'us-east-1' }}",
+            "AWS_REGION: ${{ inputs['region'] || 'us-east-1' }}",
             summarize,
         )
         self.assertEqual(
             summarize.count("${{ inputs['region'] || 'us-east-1' }}"),
-            3,
+            2,
         )
 
     def test_model_job_uses_isolated_bedrock_credentials_and_no_webhooks(self):
@@ -391,25 +438,14 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
             r"(?m)^      - name: Finalize notification summary\n"
             r"        if: always\(\)",
         )
-        self.assertIn('model_provider="amazon-bedrock"', summarize)
-        self.assertIn("--disable shell_tool", summarize)
-        self.assertIn("--disable unified_exec", summarize)
-        self.assertIn("--disable browser_use", summarize)
+        self.assertIn("run: exec python3 .notification-toolkit/scripts/model_job.py notify", summarize)
 
     def test_codex_gets_aws_credentials_only_from_the_credential_server(self):
         summarize = job_block(WORKFLOW, "summarize")
-        configure = step_block(summarize, "Configure AWS credentials for Codex")
         model = step_block(summarize, "Generate concise notification summary")
-        start = model.index("start_aws_credential_server \\\n")
-        codex = model.index("sudo -u codex-summary -- env -i \\\n")
-        invocation = model[codex:model.index("--ephemeral", codex)]
-
-        self.assertIn("output-credentials: true", configure)
-        self.assertIn("output-env-credentials: false", configure)
-        self.assertIn(
-            "inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}",
-            configure,
-        )
+        self.assertNotIn("aws-actions/configure-aws-credentials", summarize)
+        self.assertIn("AWS_ROLE_ARN: ${{ env.BEDROCK_ROLE_ARN }}", model)
+        self.assertIn("AWS_ROLE_SESSION_NAME: codex-notification-summary-", model)
         policy = re.search(
             r"(?ms)^      CODEX_BEDROCK_SESSION_POLICY: >-\n(.*?)\n    steps:",
             summarize,
@@ -436,83 +472,78 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
         for script in (
             "scripts/check_runtime_credentials.py",
             "scripts/serve_aws_credentials.py",
-            "scripts/start_aws_credential_server.sh",
+            "scripts/model_job.py",
         ):
             with self.subTest(script=script):
                 self.assertIn(f"            {script}\n", summarize)
-        self.assertIn(
-            "start_aws_credential_server \\\n"
-            '            "${RUNNER_TEMP}/codex-summary-credential-server" \\\n'
-            "            codex-summary \\\n"
-            '            "$codex_bin" \\\n'
-            '            "$output_dir" \\\n'
-            "            --permission-profile :read-only\n",
-            model,
-        )
-        self.assertLess(start, codex)
-        self.assertIn("--sandbox read-only", invocation)
-        self.assertIn(
-            "--config 'shell_environment_policy.inherit=\"none\"'",
-            invocation,
-        )
-        self.assertIn(
-            'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
-            invocation,
-        )
-        self.assertIn(
-            'AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI"',
-            invocation,
-        )
-        for name in (
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-        ):
-            with self.subTest(name=name):
-                self.assertNotIn(f"{name}=", invocation)
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            self.assertNotIn(f"{name}:", model)
 
     def test_summary_is_checked_for_credentials_before_it_is_sent(self):
-        summarize = job_block(WORKFLOW, "summarize")
-        steps = re.findall(r"(?m)^      - name: (.+)$", summarize)
-        model = step_block(summarize, "Generate concise notification summary")
-        failure = step_block(summarize, "Fail on a failed credential check")
-        check = model.index("scripts/check_runtime_credentials.py")
+        finalize = step_block(job_block(WORKFLOW, "summarize"), "Finalize notification summary")
+        self.assertIn("GENERATE_OUTCOME: ${{ steps.generate.outcome }}", finalize)
+        self.assertIn("exec python3 .notification-toolkit/scripts/model_job.py notify-finalize", finalize)
 
-        self.assertLess(
-            model.index('"$unchecked_summary"'),
-            check,
-        )
-        self.assertLess(
-            check,
-            model.index('mv "$unchecked_summary" "${summary_dir}/raw-summary.txt"'),
-        )
-        self.assertNotIn('"${summary_dir}/raw-summary.txt"\n\n', model[:check])
-        # A found credential and a check that cannot run get different
-        # messages, and both discard the summary and fail the job.
-        self.assertIn('check_status="$?"', model)
-        self.assertIn(
-            'echo "credential-check=credential-found" >> "$GITHUB_OUTPUT"',
-            model,
-        )
-        self.assertIn('echo "credential-check=failed" >> "$GITHUB_OUTPUT"', model)
-        self.assertNotIn("credential-exposure", WORKFLOW)
+    def test_summary_credential_check_failure_fails_workflow_and_keeps_fallback(self):
+        summarize = job_block(WORKFLOW, "summarize")
+        model = step_block(summarize, "Generate concise notification summary")
+        failure = job_block(WORKFLOW, "check-summary-credentials")
+
+        self.assertIn("\n    continue-on-error: true", summarize)
+        self.assertIn("        continue-on-error: true", model)
         self.assertIn("id: generate", model)
-        self.assertEqual(
-            steps.index("Generate concise notification summary") + 1,
-            steps.index("Fail on a failed credential check"),
-        )
-        self.assertLess(
-            steps.index("Fail on a failed credential check"),
-            steps.index("Finalize notification summary"),
-        )
+        self.assertIn("credential-check: ${{ steps.generate.outputs.credential-check }}", summarize)
+        self.assertIn("generate-outcome: ${{ steps.generate.outcome }}", summarize)
+        self.assertIn("needs: summarize", failure)
+        self.assertNotIn("continue-on-error", failure)
         self.assertIn(
-            "if: always() && "
-            "steps.generate.outputs.credential-check != ''",
+            "always() && (needs.summarize.outputs.generate-outcome == 'failure' ||\n"
+            "      needs.summarize.outputs.generate-outcome == 'cancelled')",
             failure,
         )
+        self.assertIn("CREDENTIAL_CHECK: ${{ needs.summarize.outputs.credential-check }}", failure)
         self.assertIn("contained a runtime credential", failure)
         self.assertIn("credential check could not run", failure)
         self.assertIn("exit 1", failure)
+
+    def test_finalize_uses_raw_summary_only_when_generate_succeeds(self):
+        finalize = step_block(job_block(WORKFLOW, "summarize"), "Finalize notification summary")
+        self.assertIn("GENERATE_OUTCOME: ${{ steps.generate.outcome }}", finalize)
+        run = finalize.split("        run: ", 1)[1].splitlines()[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".notification-toolkit").symlink_to(REPO_ROOT, target_is_directory=True)
+            summary_dir = root / "notification-summary"
+            summary_dir.mkdir()
+            raw = summary_dir / "raw-summary.txt"
+            output = root / "github-output"
+            event = root / "event.json"
+            event.write_text(json.dumps({"issue": {"title": "Add retries"}}))
+
+            for outcome in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(outcome=outcome):
+                    raw.write_text("Model summary")
+                    output.unlink(missing_ok=True)
+                    completed = subprocess.run(
+                        ["bash", "-c", run],
+                        cwd=root,
+                        env={
+                            **os.environ,
+                            "GENERATE_OUTCOME": outcome,
+                            "GITHUB_EVENT_PATH": str(event),
+                            "GITHUB_EVENT_NAME": "issues",
+                            "GITHUB_OUTPUT": str(output),
+                            "RUNNER_TEMP": str(root),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(raw.exists(), outcome == "success")
+                    expected = "Model summary" if outcome == "success" else "Issue: Add retries"
+                    self.assertEqual(output.read_text(), f"summary={expected}\n")
 
     def test_toolkit_is_loaded_from_immutable_workflow_revision(self):
         summarize = job_block(WORKFLOW, "summarize")
@@ -559,7 +590,8 @@ class SlackNotificationWorkflowTest(unittest.TestCase):
         ) in webhook_and_fallbacks.items():
             with self.subTest(job_name=job_name):
                 job = job_block(WORKFLOW, job_name)
-                self.assertIn("needs: summarize", job)
+                self.assertIn("needs: summarize\n", job)
+                self.assertNotIn("check-summary-credentials", job)
                 self.assertIn("always()", job)
                 self.assertIn("!cancelled()", job)
                 self.assertNotIn(

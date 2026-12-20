@@ -4117,7 +4117,7 @@ def main() -> int:
             f"{error}",
             file=sys.stderr,
         )
-        return 1
+        return 3
     except ImplementationError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

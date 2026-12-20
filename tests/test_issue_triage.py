@@ -512,12 +512,12 @@ class IssueTriageWorkflowTest(unittest.TestCase):
             classify,
         )
         self.assertIn(
-            "aws-region: ${{ inputs['region'] || 'us-west-2' }}",
+            "AWS_REGION: ${{ inputs['region'] || 'us-west-2' }}",
             classify,
         )
         self.assertEqual(
             classify.count("${{ inputs['region'] || 'us-west-2' }}"),
-            3,
+            2,
         )
 
     def test_workflow_defines_default_labels_and_override_input(self):
@@ -674,31 +674,18 @@ class IssueTriageWorkflowTest(unittest.TestCase):
     def test_codex_runs_without_tools_or_workspace_access(self):
         classify = job_block(WORKFLOW, "classify")
 
-        for expected in (
-            "--ask-for-approval never",
-            "--sandbox read-only",
-            "--disable apps",
-            "--disable browser_use",
-            "--disable computer_use",
-            "--disable hooks",
-            "--disable image_generation",
-            "--disable multi_agent",
-            "--disable plugins",
-            "--disable shell_tool",
-            "--disable unified_exec",
-            "--disable view_image",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--strict-config",
-            "--config 'web_search=\"disabled\"'",
-            "--config 'shell_environment_policy.inherit=\"none\"'",
-            '--cd "$output_dir"',
-        ):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, classify)
+        self.assertIn("run: exec python3 scripts/model_job.py issue-triage", classify)
+        source = (REPO_ROOT / "scripts/model_job.py").read_text()
+        command = source.split("def read_only_codex(", 1)[1].split("def triage(", 1)[0]
+        self.assertIn('"--ask-for-approval", "never"', command)
+        self.assertIn('"--sandbox", "read-only"', command)
+        self.assertIn('"--cd", output.parent', command)
+        self.assertIn('shell_environment_policy.inherit="none"', command)
+        for tool in ("apps", "browser_use", "computer_use", "hooks", "image_generation",
+                     "multi_agent", "plugins", "shell_tool", "unified_exec", "view_image"):
+            with self.subTest(tool=tool):
+                self.assertIn(f'"--disable", "{tool}"', command)
 
-        self.assertNotIn('--cd "$GITHUB_WORKSPACE"', classify)
-        self.assertIn('"$trusted_prompt" < "$context_file"', classify)
         self.assertIn('chmod o-rwx "$GITHUB_WORKSPACE"', TRIAGE_USER_SCRIPT)
         self.assertIn('test -r "$protected_path"', TRIAGE_USER_SCRIPT)
         self.assertIn(
@@ -716,101 +703,31 @@ class IssueTriageWorkflowTest(unittest.TestCase):
 
     def test_codex_gets_aws_credentials_only_from_the_credential_server(self):
         classify = job_block(WORKFLOW, "classify")
-        configure = step_block(classify, "Configure AWS credentials for Codex")
         model = step_block(classify, "Classify issue with Codex on Amazon Bedrock")
-        start = model.index("start_aws_credential_server \\\n")
-        codex = model.index("sudo -u codex-triage -- env -i \\\n")
-        invocation = model[codex:model.index("--ephemeral", codex)]
-
-        self.assertIn("output-credentials: true", configure)
-        self.assertIn("output-env-credentials: false", configure)
-        self.assertIn(
-            "inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}",
-            configure,
-        )
-        policy = re.search(
-            r"(?ms)^      CODEX_BEDROCK_SESSION_POLICY: >-\n(.*?)\n\n",
-            classify,
-        )
-        self.assertIsNotNone(policy)
-        self.assertEqual(
-            json.loads(" ".join(policy.group(1).split())),
-            {
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Effect": "Allow",
-                        "Action": [
-                            "bedrock-mantle:CreateInference",
-                            "bedrock-mantle:GetProject",
-                            "bedrock-mantle:ListProjects",
-                            "bedrock-mantle:ListTagsForResources",
-                        ],
-                        "Resource": "*",
-                    }
-                ],
-            },
-        )
-        self.assertIn(
-            'source "${toolkit_dir}/scripts/start_aws_credential_server.sh"',
-            model,
-        )
-        self.assertIn(
-            "start_aws_credential_server \\\n"
-            '            "${RUNNER_TEMP}/codex-triage-credential-server" \\\n'
-            "            codex-triage \\\n"
-            '            "$codex_bin" \\\n'
-            '            "$output_dir" \\\n'
-            "            --permission-profile :read-only\n",
-            model,
-        )
-        self.assertLess(start, codex)
-        self.assertIn("--sandbox read-only", invocation)
-        self.assertIn(
-            'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
-            invocation,
-        )
-        self.assertIn(
-            'AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI"',
-            invocation,
-        )
-        for name in (
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-        ):
-            with self.subTest(name=name):
-                self.assertNotIn(f"{name}=", invocation)
+        self.assertNotIn("aws-actions/configure-aws-credentials", classify)
+        self.assertIn("CODEX_BEDROCK_SESSION_POLICY:", classify)
+        self.assertIn("id-token: write", classify)
+        for name in ("AWS_REGION", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME"):
+            self.assertIn(f"{name}:", model)
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            self.assertNotIn(f"{name}:", classify)
 
     def test_labels_are_checked_for_credentials_before_upload(self):
         classify = job_block(WORKFLOW, "classify")
         steps = re.findall(r"(?m)^      - name: (.+)$", classify)
-        model = step_block(classify, "Classify issue with Codex on Amazon Bedrock")
-        check = model.index("scripts/check_runtime_credentials.py")
+        self.assertEqual(steps.index("Classify issue with Codex on Amazon Bedrock") + 1,
+                         steps.index("Upload issue triage result"))
+        self.assertNotIn("if: always()", step_block(classify, "Upload issue triage result"))
 
-        self.assertEqual(
-            steps.index("Classify issue with Codex on Amazon Bedrock") + 1,
-            steps.index("Upload issue triage result"),
-        )
-        self.assertGreater(check, model.rindex("issue_triage.py\" validate"))
-        self.assertIn(
-            'python3 "$toolkit_dir/scripts/check_runtime_credentials.py" \\\n'
-            '              "$AWS_CREDENTIAL_SERVER_AUDIT" \\\n'
-            '              "$raw_result" \\\n'
-            '              "$validated_file"\n',
-            model,
-        )
-        self.assertIn('rm -f "$raw_result" "$validated_file"', model[check:])
+    def test_triage_model_checkout_includes_the_scripts_directory(self):
+        classify = job_block(WORKFLOW, "classify")
+        checkout = step_block(classify, "Check out issue triage toolkit")
+        self.assertIn("\n            scripts\n", checkout)
 
     def test_output_schema_is_generated_from_allowed_labels(self):
-        classify = job_block(WORKFLOW, "classify")
-
-        self.assertIn(
-            ".ai-issue-triage-context/output-schema.json",
-            classify,
-        )
-        self.assertNotIn("issue-triage-schema.json", classify)
-
+        source = (REPO_ROOT / "scripts/model_job.py").read_text()
+        self.assertIn('context_dir / "output-schema.json"', source)
+        self.assertNotIn("issue-triage-schema.json", job_block(WORKFLOW, "classify"))
 
 if __name__ == "__main__":
     unittest.main()

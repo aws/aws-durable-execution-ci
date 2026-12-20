@@ -231,9 +231,25 @@ def write_github_output(output_path: Path, summary: str) -> None:
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "normalize":
+        try:
+            summary = read_ai_summary(Path(sys.argv[2]))
+            Path(sys.argv[3]).write_text(summary, encoding="utf-8")
+        except ValueError:
+            print("AI summary could not be normalized.", file=sys.stderr)
+            return 1
+        except OSError:
+            print("AI summary input or output could not be accessed.", file=sys.stderr)
+            return 2
+        except Exception:
+            print("AI summary normalization failed.", file=sys.stderr)
+            return 2
+        return 0
+
     if len(sys.argv) != 3 or sys.argv[1] not in {"prepare", "finalize"}:
         print(
-            "usage: summarize_notification.py <prepare|finalize> <path>",
+            "usage: summarize_notification.py <prepare|finalize> <path>"
+            " | normalize <input> <output>",
             file=sys.stderr,
         )
         return 2
