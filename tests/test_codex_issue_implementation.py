@@ -46,7 +46,7 @@ USER_SCRIPT = (
     REPO_ROOT / "scripts/prepare_codex_implementation_user.sh"
 ).read_text(encoding="utf-8")
 CREDENTIAL_SERVER_SCRIPT = (
-    REPO_ROOT / "scripts/start_aws_credential_server.sh"
+    REPO_ROOT / "scripts/serve_aws_credentials.py"
 ).read_text(encoding="utf-8")
 SCRIPT_PATH = REPO_ROOT / "scripts/codex_issue_implementation.py"
 # The script imports check_runtime_credentials from its own directory.
@@ -5422,7 +5422,7 @@ class ValidationPolicyTest(unittest.TestCase):
             "validate_model_command",
             side_effect=error,
         ), redirect_stderr(stderr):
-            self.assertEqual(IMPLEMENTATION.main(), 1)
+            self.assertEqual(IMPLEMENTATION.main(), 3)
 
         self.assertEqual(
             stderr.getvalue(),
@@ -6011,23 +6011,13 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         assert reconcile is not None and model is not None
         self.assertIn("timeout-minutes: 140", reconcile.group(1))
-        self.assertIn("\n            2h \\\n", model.group(1))
-        self.assertIn(
-            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-            CREDENTIAL_SERVER_SCRIPT,
-        )
+        source = (REPO_ROOT / "scripts/model_job.py").read_text()
+        self.assertIn('job.attempt(source, raw, prompt, "2h", command)', source)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN", CREDENTIAL_SERVER_SCRIPT)
         self.assertIn("AWS_ROLE_ARN:", model.group(1))
         self.assertIn("AWS_ROLE_SESSION_NAME:", model.group(1))
-        self.assertIn(
-            'source "$TOOLKIT_PATH/scripts/start_aws_credential_server.sh"\n',
-            model.group(1),
-        )
-        self.assertIn(
-            "CODEX_RUNTIME_CREDENTIALS_PATH="
-            '"$AWS_CREDENTIAL_SERVER_AUDIT"',
-            model.group(1),
-        )
-        self.assertNotIn("runtime_aws_access_key_id", model.group(1))
+        self.assertIn('exec python3 "$TOOLKIT_PATH/scripts/model_job.py" worker', model.group(1))
+        self.assertIn('"CODEX_RUNTIME_CREDENTIALS_PATH": str(job.server.audit)', source)
 
     def test_file_sparse_checkout_disables_cone_mode(self):
         checkout = re.search(
@@ -6040,7 +6030,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         for script in (
             "scripts/check_runtime_credentials.py",
             "scripts/serve_aws_credentials.py",
-            "scripts/start_aws_credential_server.sh",
+            "scripts/model_job.py",
         ):
             with self.subTest(script=script):
                 self.assertIn(script, checkout.group(1))
@@ -6112,10 +6102,6 @@ class WorkflowPolicyTest(unittest.TestCase):
                     entry_workflow,
                 )
         self.assertIn(
-            "aws-region: ${{ inputs['region'] || 'us-west-2' }}",
-            WORKER_WORKFLOW,
-        )
-        self.assertIn(
             "AWS_REGION: ${{ inputs['region'] || 'us-west-2' }}",
             WORKER_WORKFLOW,
         )
@@ -6171,7 +6157,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("implementation-label", WORKER_WORKFLOW)
         self.assertNotIn("IMPLEMENTATION_LABEL", WORKER_WORKFLOW)
 
-    def test_model_step_has_no_github_token_and_uses_workspace_sandbox(self):
+    def test_model_step_has_no_github_token_and_uses_worker_permissions(self):
         model = re.search(
             r"(?ms)^      - name: Implement current issue work with Codex\n"
             r"(.*?)(?=^      - name:|\Z)",
@@ -6184,76 +6170,28 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("CODEX_PUBLISH_ACTOR", block)
         self.assertNotIn("GH_TOKEN", block)
         self.assertNotIn("GITHUB_TOKEN", block)
-        self.assertIn("--sandbox workspace-write", block)
-        self.assertIn("shell_environment_policy.inherit=\"core\"", block)
-        self.assertIn(
-            "sandbox_workspace_write.network_access=false",
-            block,
-        )
-        self.assertIn(
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            block,
-        )
-        self.assertIn("GIT_OPTIONAL_LOCKS=0", block)
-        self.assertIn("HOME=/home/codex-implement", block)
-        self.assertIn(
-            (
-                'shell_environment_policy.set={HOME="/home/codex-implement",'
-                'GIT_OPTIONAL_LOCKS="0"}'
-            ),
-            block,
-        )
-        self.assertNotIn("--skip-git-repo-check", block)
+        self.assertNotIn("aws-actions/configure-aws-credentials", WORKER_WORKFLOW)
         self.assertNotIn("codex-implementation-env", WORKER_WORKFLOW)
-        self.assertIn(
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI=\"$AWS_CREDENTIAL_SERVER_URI\"",
-            block,
-        )
-        self.assertNotIn("--sandbox-state-disable-network", block)
-        # The shared script starts the credential server and probes the
-        # sandbox with the options the worker gives Codex.
-        start = (
-            "start_aws_credential_server \\\n"
-            '            "$credential_proxy_dir" \\\n'
-            "            codex-implement \\\n"
-            '            "$codex_bin" \\\n'
-            '            "$GITHUB_WORKSPACE" \\\n'
-            "            --config 'sandbox_workspace_write.network_access=false' \\\n"
-            "            --permission-profile :workspace\n"
-        )
-        self.assertIn(start, block)
-        self.assertLess(block.index("trap cleanup EXIT"), block.index(start))
-        self.assertIn("            stop_aws_credential_server\n", block)
-        self.assertNotIn("serve_aws_credentials.py", block)
-        self.assertEqual(block.count("--permission-profile :workspace"), 1)
-        self.assertEqual(block.count('--cd "$GITHUB_WORKSPACE"'), 1)
-        self.assertEqual(
-            block.count(
-                "sandbox_workspace_write.network_access=false"
-            ),
-            2,
-        )
-        self.assertIn("sudo -u codex-implement -- env -i", block)
-        model_command_start = block.rindex(
-            "sudo -u codex-implement -- env -i"
-        )
-        self.assertLess(block.index(start), model_command_start)
-        model_command = block[
-            model_command_start:
-            block.index('"$codex_bin" \\\n', model_command_start)
-        ]
-        self.assertNotIn("AWS_ACCESS_KEY_ID", model_command)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", model_command)
-        self.assertNotIn("AWS_SESSION_TOKEN", model_command)
-        self.assertNotIn("ACTIONS_ID_TOKEN_REQUEST", model_command)
-        self.assertIn("--disable multi_agent", block)
-        self.assertIn("--ignore-rules", block)
-        self.assertIn("project_doc_max_bytes=0", block)
-        self.assertIn("trusted-instructions", block)
-        self.assertIn('cat "$trusted_instructions"', block)
-        self.assertIn("-o root", block)
-        self.assertIn("-m 440", block)
-        self.assertIn("/dev/null", block)
+        source = (REPO_ROOT / "scripts/model_job.py").read_text()
+        worker = source.split("def worker(", 1)[1].split("def notify(", 1)[0]
+        self.assertIn('permissions.worker.filesystem={":root"="read",":workspace_roots"="write"}', source)
+        self.assertIn("permissions.worker.network.enabled=false", source)
+        self.assertIn('"--permission-profile", "worker"', worker)
+        self.assertIn('default_permissions="worker"', worker)
+        self.assertIn('shell_environment_policy.set={HOME="/home/codex-implement",GIT_OPTIONAL_LOCKS="0"}',
+                      worker)
+        self.assertIn('"--disable", "multi_agent"', worker)
+        self.assertIn('"--ignore-rules"', worker)
+        self.assertIn("project_doc_max_bytes=0", worker)
+        self.assertNotIn("--skip-git-repo-check", worker)
+
+    def test_worker_checks_model_output_before_validating_and_removes_invalid_result(self):
+        block = WORKER_WORKFLOW.split("- name: Upload validated publication bundle", 1)[1].split(
+            "  publish:", 1
+        )[0]
+        self.assertIn("steps.model.outcome == 'success'", block)
+        self.assertIn("codex-implementation-artifact.json", block)
+        self.assertIn("codex-implementation.patch", block)
 
     def test_publication_revalidates_after_model_execution(self):
         self.assertLess(

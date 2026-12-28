@@ -224,17 +224,14 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
         self.assertNotIn("timeout-minutes: 45", generate)
         self.assertNotIn("review-retry", generate)
         self.assertNotIn("continue-on-error: true", generate)
-        self.assertIn(
-            "CLAUDE_EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}",
-            generate,
-        )
+        self.assertEqual(generate.count("Review pull request with Claude on Amazon Bedrock"), 1)
 
     def test_claude_turn_limit_is_owned_by_the_cli_wrapper(self):
         generate = job_block(CLAUDE_WORKFLOW, "generate")
 
         self.assertIn(
-            "path_to_claude_code_executable: ${{ github.workspace }}"
-            "/.ai-review-toolkit/scripts/run_claude_isolated.sh",
+            "path_to_claude_code_executable: ${{ steps.claude-toolkit.outputs.path }}"
+            "/run_claude_isolated.py",
             generate,
         )
         self.assertNotIn("--max-turns", generate)
@@ -263,10 +260,6 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
         self.assert_input_default(CODEX_WORKFLOW, "region", "us-west-2")
         self.assert_input_default(CODEX_WORKFLOW, "reasoning-effort", "xhigh")
         self.assertIn(
-            "aws-region: ${{ inputs['region'] }}",
-            CODEX_WORKFLOW,
-        )
-        self.assertIn(
             "AWS_REGION: ${{ inputs['region'] }}",
             CODEX_WORKFLOW,
         )
@@ -274,12 +267,8 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
             "AWS_DEFAULT_REGION: ${{ inputs['region'] }}",
             CODEX_WORKFLOW,
         )
-        self.assertIn('--model "$CODEX_MODEL"', CODEX_WORKFLOW)
-        self.assertIn(
-            '--config "model_reasoning_effort='
-            '\\"${CODEX_REASONING_EFFORT}\\""',
-            CODEX_WORKFLOW,
-        )
+        self.assertIn("CODEX_MODEL: ${{ steps.review-config.outputs.model }}", CODEX_WORKFLOW)
+        self.assertIn("${{ steps.review-config.outputs.reasoning_effort }}", CODEX_WORKFLOW)
 
     def test_reviewer_jobs_use_configurable_runtime_environment(self):
         expected = (
@@ -484,148 +473,57 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
                         ],
                     },
                 )
-                self.assertIn(
-                    "inline-session-policy: "
-                    "${{ env.CODEX_BEDROCK_SESSION_POLICY }}",
-                    generate,
-                )
-                configure = step_block(
-                    generate,
-                    "Configure AWS credentials for "
-                    + ("Claude" if workflow is CLAUDE_WORKFLOW else "Codex"),
-                )
-                self.assertIn("output-credentials: true", configure)
-                self.assertIn("output-env-credentials: false", configure)
+                self.assertNotIn("aws-actions/configure-aws-credentials", generate)
 
     def test_codex_gets_aws_credentials_only_from_the_credential_server(self):
         generate = job_block(CODEX_WORKFLOW, "generate")
-        model = step_block(
-            generate,
-            "Review pull request with Codex on Amazon Bedrock",
-        )
-        start = model.index("start_aws_credential_server \\\n")
-        codex = model.index("sudo -u codex-review -- env -i \\\n")
-        invocation = model[codex:model.index("--ephemeral", codex)]
-
-        self.assertIn(
-            'source "${toolkit_dir}/scripts/start_aws_credential_server.sh"',
-            model,
-        )
-        self.assertIn(
-            "start_aws_credential_server \\\n"
-            '            "${RUNNER_TEMP}/codex-review-credential-server" \\\n'
-            "            codex-review \\\n"
-            '            "$codex_bin" \\\n'
-            '            "$GITHUB_WORKSPACE" \\\n'
-            "            --permission-profile :read-only\n",
-            model,
-        )
-        self.assertLess(start, codex)
-        self.assertIn(
-            'AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"',
-            invocation,
-        )
-        self.assertIn(
-            'AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI"',
-            invocation,
-        )
+        model = step_block(generate, "Review pull request with Codex on Amazon Bedrock")
+        self.assertIn("run: exec python3 .ai-review-toolkit/scripts/model_job.py codex-review", model)
+        for name in ("AWS_REGION", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME"):
+            self.assertIn(f"{name}:", model)
         for name in AWS_KEY_NAMES:
             with self.subTest(name=name):
-                self.assertNotIn(f"{name}=", invocation)
-        self.assertIn("--config 'default_permissions=\":read-only\"'", invocation)
-        self.assertIn(
-            "--config 'shell_environment_policy.inherit=\"core\"'",
-            invocation,
-        )
-        self.assertIn(
-            "'shell_environment_policy.exclude="
-            '["AWS_*","GH_*","GITHUB_*"]\'',
-            invocation,
-        )
+                self.assertNotIn(f"{name}:", generate)
+
+    def test_review_model_checkouts_include_the_scripts_directory(self):
+        for workflow in (CODEX_WORKFLOW, CLAUDE_WORKFLOW):
+            checkout = step_block(job_block(workflow, "generate"), "Check out AI review toolkit")
+            with self.subTest(workflow=workflow.splitlines()[0]):
+                self.assertIn("\n            scripts\n", checkout)
 
     def test_claude_gets_aws_credentials_only_from_the_credential_server(self):
         generate = job_block(CLAUDE_WORKFLOW, "generate")
         steps = re.findall(r"(?m)^      - name: (.+)$", generate)
+        review_name = "Review pull request with Claude on Amazon Bedrock"
+        self.assertEqual(steps[0], "Reject debug logging for Claude review")
+        self.assertIn("if: runner.debug == '1'", step_block(generate, steps[0]))
+        self.assertLess(steps.index("Prepare private Claude toolkit"),
+                        steps.index("Start AWS credential server for Claude"))
+        self.assertIn(
+            "run: exec python3 .ai-review-toolkit/scripts/model_job.py claude-toolkit",
+            step_block(generate, "Prepare private Claude toolkit"),
+        )
+        self.assertLess(steps.index("Start AWS credential server for Claude"), steps.index(review_name))
         start = step_block(generate, "Start AWS credential server for Claude")
-        review = step_block(
-            generate,
-            "Review pull request with Claude on Amazon Bedrock",
-        )
-        stop = step_block(generate, "Stop AWS credential server")
-
-        self.assertLess(
-            steps.index("Start AWS credential server for Claude"),
-            steps.index("Review pull request with Claude on Amazon Bedrock"),
-        )
-        self.assertLess(
-            steps.index("Review pull request with Claude on Amazon Bedrock"),
-            steps.index("Stop AWS credential server"),
-        )
-        self.assertIn(
-            "source .ai-review-toolkit/scripts/start_aws_credential_server.sh",
-            start,
-        )
-        self.assertIn(
-            'start_aws_credential_server "${RUNNER_TEMP}/claude-credential-server"\n',
-            start,
-        )
-        # A failed start stops the server in this step, and a successful
-        # start leaves it running for the review step.
-        stop_unless_started = (
-            "trap '[[ \"$server_started\" == true ]] || "
-            "stop_aws_credential_server' EXIT\n"
-        )
-        self.assertIn("server_started=false\n", start)
-        self.assertIn(stop_unless_started, start)
-        self.assertNotIn("trap 'stop_aws_credential_server' EXIT", start)
-        self.assertLess(
-            start.index(stop_unless_started),
-            start.index('start_aws_credential_server "${RUNNER_TEMP}'),
-        )
-        self.assertLess(
-            start.index('>> "$GITHUB_OUTPUT"'),
-            start.index("server_started=true\n"),
-        )
+        self.assertIn('exec python3 "$CLAUDE_TOOLKIT_DIR/model_job.py" claude-start', start)
+        for name in ("AWS_REGION", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME"):
+            self.assertIn(f"{name}:", start)
         for name in AWS_KEY_NAMES:
-            with self.subTest(name=name):
-                self.assertIn(
-                    f"{name}: ${{{{ steps.aws-credentials.outputs.",
-                    start,
-                )
-        self.assertNotIn("steps.aws-credentials", review)
-        self.assertIn(
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN: "
-            "${{ steps.credential-server.outputs.token }}",
-            review,
-        )
-        self.assertIn(
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI: "
-            "${{ steps.credential-server.outputs.uri }}",
-            review,
-        )
+            self.assertNotIn(f"{name}:", start)
+        review = step_block(generate, review_name)
+        self.assertIn("CLAUDE_STATE_DIR: ${{ runner.temp }}/claude-credential-server", review)
         self.assertIn("AWS_ACCESS_KEY_ID: unused-see-credential-server", review)
-        self.assertIn(
-            "AWS_SECRET_ACCESS_KEY: unused-see-credential-server",
-            review,
-        )
-        self.assertNotIn("AWS_SESSION_TOKEN", review)
-        self.assertIn("if: always() && steps.credential-server.outputs.pid", stop)
-        self.assertIn(
-            '--disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"',
-            review,
-        )
-
-        wrapper = (REPO_ROOT / "scripts/run_claude_isolated.sh").read_text(
-            encoding="utf-8"
-        )
-        allowlist = re.search(r"(?ms)^allowlist=\(\n(.*?)^\)", wrapper)
-        self.assertIsNotNone(allowlist)
-        names = allowlist.group(1).split()
-        self.assertIn("AWS_CONTAINER_CREDENTIALS_FULL_URI", names)
-        self.assertIn("AWS_CONTAINER_AUTHORIZATION_TOKEN", names)
-        for name in AWS_KEY_NAMES:
-            with self.subTest(name=name):
-                self.assertNotIn(name, names)
+        self.assertIn("AWS_SECRET_ACCESS_KEY: unused-see-credential-server", review)
+        for name in ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                     "AWS_SESSION_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+            self.assertNotIn(name, review)
+        self.assertIn('ACTIONS_STEP_DEBUG: "false"', review)
+        self.assertIn("--no-session-persistence", review)
+        self.assertIn('--disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch"', review)
+        stop = step_block(generate, "Stop AWS credential server")
+        self.assertIn("if: always() && steps.claude-toolkit.outcome == 'success'", stop)
+        self.assertIn('exec python3 "$CLAUDE_TOOLKIT_DIR/model_job.py" claude-stop', stop)
+        self.assertNotIn("steps.credential-server.outputs", generate)
 
     def test_reviews_are_checked_for_credentials_before_upload(self):
         cases = (
@@ -633,38 +531,50 @@ class AiPrReviewWorkflowTest(unittest.TestCase):
                 CODEX_WORKFLOW,
                 "Review pull request with Codex on Amazon Bedrock",
                 "Upload Codex review",
-                '"$review_file"',
+                [],
             ),
             (
                 CLAUDE_WORKFLOW,
                 "Save Claude review",
                 "Upload Claude review",
-                '"$review_file"',
+                ["Stop AWS credential server"],
             ),
         )
-        for workflow, check_step, upload_step, checked in cases:
+        for workflow, check_step, upload_step, between in cases:
             with self.subTest(workflow=workflow.splitlines()[0]):
                 generate = job_block(workflow, "generate")
                 steps = re.findall(r"(?m)^      - name: (.+)$", generate)
                 check = step_block(generate, check_step)
                 upload = step_block(generate, upload_step)
 
+                # Only the credential server's stop step may run between
+                # the check and the upload.
                 self.assertEqual(
-                    steps.index(check_step) + 1,
-                    steps.index(upload_step),
+                    steps[steps.index(check_step) + 1:steps.index(upload_step)],
+                    between,
                 )
-                self.assertRegex(
-                    check,
-                    r"scripts/check_runtime_credentials\.py\"? \\\n"
-                    r"\s+\"\$\{?[A-Z_]*AUDIT\}?\" \\\n"
-                    rf"\s+{re.escape(checked)}\n",
-                )
-                self.assertIn('rm -f "$review_file"', check)
+                self.assertIn("run: exec python3", check)
+                self.assertIn("model_job.py", check)
                 self.assertNotIn("if: always()", upload)
                 self.assertIn(
                     "needs: generate",
                     job_block(workflow, "post"),
                 )
+
+    def test_codex_checks_every_attempt_before_validating(self):
+        script = (REPO_ROOT / "scripts/model_job.py").read_text()
+        attempt = script.split("    def attempt(", 1)[1].split("    def cleanup(", 1)[0]
+        self.assertLess(attempt.index("self.model.cleanup()"), attempt.index("copy_model_output"))
+        self.assertLess(attempt.index("copy_model_output"), attempt.index("self.check(*checked)"))
+
+    def test_claude_checks_execution_file_and_always_removes_it(self):
+        generate = job_block(CLAUDE_WORKFLOW, "generate")
+        save = step_block(generate, "Save Claude review")
+        self.assertIn("if: always() && steps.credential-server.outcome == 'success'", save)
+        self.assertNotIn("steps.review.outputs.execution_file", save)
+        self.assertIn('exec python3 "$CLAUDE_TOOLKIT_DIR/model_job.py" claude-save', save)
+        clear = step_block(generate, "Clear Claude execution output")
+        self.assertIn('exec python3 "$CLAUDE_TOOLKIT_DIR/model_job.py" claude-clear', clear)
 
     def test_review_contract_requires_stable_finding_correlation(self):
         finding_schema = REVIEW_SCHEMA["properties"]["comments"]["items"]

@@ -27,7 +27,12 @@ class CheckRuntimeCredentialsTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def check(self, *contents: str, audit: Path | None = None):
+    def check(
+        self,
+        *contents: str,
+        audit: Path | None = None,
+        extra_environment: dict[str, str] | None = None,
+    ):
         files = []
         for index, content in enumerate(contents):
             path = self.root / f"output-{index}.json"
@@ -39,6 +44,7 @@ class CheckRuntimeCredentialsTest(unittest.TestCase):
             if not name.startswith(("AWS_", "GH_", "GITHUB_", "CODEX_"))
         }
         environment["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = SERVER_TOKEN
+        environment.update(extra_environment or {})
         return subprocess.run(
             [sys.executable, str(SCRIPT), str(audit or self.audit), *files],
             env=environment,
@@ -76,6 +82,42 @@ class CheckRuntimeCredentialsTest(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 1)
 
+    def test_checks_escaped_credentials_in_earlier_duplicate_members(self):
+        escaped = "".join(f"\\u{ord(character):04x}" for character in AUDITED[0])
+        completed = self.check(
+            '{"reviews":[{"summary":"' + escaped + '","summary":"clean"}]}'
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertNotIn(AUDITED[0], completed.stderr)
+
+    def test_decoded_json_with_an_unpaired_surrogate_is_checked(self):
+        escaped = "".join(f"\\u{ord(character):04x}" for character in AUDITED[0])
+        for text, expected in (("", 0), (escaped, 1)):
+            with self.subTest(expected=expected):
+                completed = self.check(r'"\ud800' + text + '"')
+                self.assertEqual(completed.returncode, expected, completed.stderr)
+                self.assertNotIn("Traceback", completed.stderr)
+
+    def test_unexpected_error_returns_status_two_with_a_fixed_message(self):
+        self.audit.write_text(r'["\ud800"]', encoding="utf-8")
+        completed = self.check("private output text")
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(
+            completed.stderr, "::error::The runtime credential check could not run.\n"
+        )
+        self.assertEqual(completed.stdout, "")
+
+    def test_checks_the_bedrock_bearer_token(self):
+        completed = self.check(
+            "bedrock-bearer-token",
+            extra_environment={"AWS_BEARER_TOKEN_BEDROCK": "bedrock-bearer-token"},
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertNotIn("bedrock-bearer-token", completed.stderr)
+
     def test_rejects_a_missing_or_invalid_audit(self):
         for content in (None, "{}", "[]", '[""]', "not json"):
             with self.subTest(content=content):
@@ -105,6 +147,27 @@ class CheckRuntimeCredentialsTest(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 2)
         self.assertIn("cannot read model output", completed.stderr)
+
+    def test_a_match_takes_precedence_over_an_unreadable_input(self):
+        output = self.root / "output.json"
+        output.write_text(json.dumps({"summary": AUDITED[0]}), encoding="utf-8")
+        completed = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), str(self.audit),
+                str(self.root / "missing.json"), str(output),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn("output.json contains a runtime credential", completed.stderr)
+
+    def test_the_server_token_is_still_checked_if_the_audit_cannot_be_read(self):
+        completed = self.check(SERVER_TOKEN, audit=self.root / "missing.json")
+
+        self.assertEqual(completed.returncode, 1, completed.stderr)
 
     def test_values_without_an_audit_come_from_the_environment(self):
         # The issue worker calls this function directly, and passes no audit

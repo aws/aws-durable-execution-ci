@@ -10,6 +10,8 @@ environment. A file that parses as JSON is checked a second time after its
 escapes are decoded, because the publishers decode them before posting.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys
@@ -20,6 +22,7 @@ ENVIRONMENT_CREDENTIALS = (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "CODEX_CREDENTIAL_PROXY_TOKEN",
     "GH_TOKEN",
@@ -27,6 +30,7 @@ ENVIRONMENT_CREDENTIALS = (
 )
 MAX_AUDIT_BYTES = 5_000_000
 MAX_AUDIT_VALUES = 100
+CHECK_FAILED = "The runtime credential check could not run."
 
 
 class CredentialCheckError(RuntimeError):
@@ -70,7 +74,8 @@ def runtime_credential_values(audit_path: Path | None) -> list[bytes]:
 def decoded_forms(content: bytes) -> list[bytes]:
     forms = [content]
     try:
-        parsed = json.loads(content)
+        # Keep every member so an earlier value with the same key is checked.
+        parsed = json.loads(content, object_pairs_hook=list)
     except (UnicodeDecodeError, json.JSONDecodeError):
         return forms
     forms.append(
@@ -78,7 +83,7 @@ def decoded_forms(content: bytes) -> list[bytes]:
             parsed,
             ensure_ascii=False,
             separators=(",", ":"),
-        ).encode("utf-8")
+        ).encode("utf-8", errors="surrogatepass")
     )
     return forms
 
@@ -87,9 +92,11 @@ def contains_runtime_credential(
     content: bytes,
     credentials: list[bytes],
 ) -> bool:
+    if any(credential in content for credential in credentials):
+        return True
     return any(
         credential in form
-        for form in decoded_forms(content)
+        for form in decoded_forms(content)[1:]
         for credential in credentials
     )
 
@@ -101,24 +108,38 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
+    check_error = None
     try:
-        credentials = runtime_credential_values(Path(argv[1]))
+        try:
+            credentials = runtime_credential_values(Path(argv[1]))
+        except CredentialCheckError as error:
+            check_error = str(error)
+        except Exception:
+            check_error = CHECK_FAILED
+        if check_error is not None:
+            credentials = runtime_credential_values(None)
+
         for name in argv[2:]:
             try:
                 content = Path(name).read_bytes()
-            except OSError as error:
-                raise CredentialCheckError(
-                    f"cannot read model output {name}"
-                ) from error
-            if contains_runtime_credential(content, credentials):
+                matched = contains_runtime_credential(content, credentials)
+            except OSError:
+                check_error = check_error or f"cannot read model output {name}"
+                continue
+            except Exception:
+                check_error = check_error or CHECK_FAILED
+                continue
+            if matched:
                 print(
                     f"::error::Model output {name} contains a runtime "
                     "credential.",
                     file=sys.stderr,
                 )
                 return 1
-    except CredentialCheckError as error:
-        print(f"::error::{error}", file=sys.stderr)
+    except Exception:
+        check_error = CHECK_FAILED
+    if check_error is not None:
+        print(f"::error::{check_error}", file=sys.stderr)
         return 2
     return 0
 

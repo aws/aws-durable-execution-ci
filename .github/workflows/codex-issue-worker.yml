@@ -115,9 +115,9 @@ jobs:
             scripts/check_runtime_credentials.py
             scripts/codex_issue_implementation.py
             scripts/install_codex_cli.sh
+            scripts/model_job.py
             scripts/prepare_codex_implementation_user.sh
             scripts/serve_aws_credentials.py
-            scripts/start_aws_credential_server.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -266,21 +266,6 @@ jobs:
           bash "$TOOLKIT_PATH/scripts/install_codex_cli.sh"
           "$TOOLKIT_PATH"
 
-      - name: Configure AWS credentials for Codex
-        if: steps.prepare.outputs.run_model == 'true'
-        id: aws-credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.BEDROCK_ROLE_ARN }}
-          role-session-name: >-
-            codex-${{ inputs['work-key'] }}-${{ github.run_id }}
-          aws-region: ${{ inputs['region'] || 'us-west-2' }}
-          audience: sts.amazonaws.com
-          inline-session-policy: ${{ env.CODEX_BEDROCK_SESSION_POLICY }}
-          mask-aws-account-id: true
-          output-credentials: true
-          output-env-credentials: false
-
       - name: Implement current issue work with Codex
         if: steps.prepare.outputs.run_model == 'true'
         id: model
@@ -289,14 +274,6 @@ jobs:
             ${{ steps.config.outputs.allow_workflow_changes == 'true' ||
                 steps.prepare.outputs.command_allows_workflow_changes ==
                 'true' }}
-          AWS_ACCESS_KEY_ID: >-
-            ${{ steps.aws-credentials.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: >-
-            ${{ steps.aws-credentials.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: >-
-            ${{ steps.aws-credentials.outputs.aws-session-token }}
-          AWS_CREDENTIAL_EXPIRATION: >-
-            ${{ steps.aws-credentials.outputs.aws-expiration }}
           AWS_REGION: ${{ inputs['region'] || 'us-west-2' }}
           AWS_DEFAULT_REGION: ${{ inputs['region'] || 'us-west-2' }}
           AWS_ROLE_ARN: ${{ secrets.BEDROCK_ROLE_ARN }}
@@ -306,165 +283,7 @@ jobs:
           CODEX_REASONING_EFFORT: >-
             ${{ steps.config.outputs.reasoning_effort }}
           TOOLKIT_PATH: ${{ runner.temp }}/codex-implementation-toolkit
-        run: |
-          set -euo pipefail
-
-          codex_bin="$(command -v codex)"
-          output_parent="${RUNNER_TEMP}/codex-implementation-output"
-          sudo install \
-            -d \
-            -m 711 \
-            -o root \
-            -g root \
-            "$output_parent"
-          output_dir="${output_parent}/result"
-          sudo install \
-            -d \
-            -m 750 \
-            -o root \
-            -g codex-implement \
-            "$output_dir"
-          output_file="${output_dir}/result.json"
-          output_schema="${output_dir}/schema.json"
-          prompt_file="${RUNNER_TEMP}/codex-implementation-prompt.md"
-          trusted_instructions="${RUNNER_TEMP}/codex-trusted-instructions.json"
-          credential_proxy_dir="${RUNNER_TEMP}/codex-credential-proxy"
-          trusted_prompt="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation.md"
-          trusted_schema="${TOOLKIT_PATH}/.github/prompts/codex-issue-implementation-schema.json"
-          # shellcheck source=/dev/null
-          source "$TOOLKIT_PATH/scripts/start_aws_credential_server.sh"
-          cleanup() {
-            stop_aws_credential_server
-            rm -rf "$credential_proxy_dir"
-            sudo rm -rf "$output_parent"
-          }
-          trap cleanup EXIT
-
-          python3 \
-            "$TOOLKIT_PATH/scripts/codex_issue_implementation.py" \
-            trusted-instructions \
-            "${RUNNER_TEMP}/codex-implementation-state.json" \
-            "$trusted_instructions" \
-            "$GITHUB_WORKSPACE"
-
-          {
-            cat "$trusted_prompt"
-            printf '\n\n%s\n' '```json'
-            cat "$trusted_instructions"
-            printf '%s\n' '```'
-            printf '\n\n%s\n' 'Untrusted reconciliation context follows:'
-            printf '\n\n%s\n' '```json'
-            cat "${RUNNER_TEMP}/codex-implementation-context.json"
-            printf '%s\n' '```'
-          } > "$prompt_file"
-
-          sudo install \
-            -m 440 \
-            -o root \
-            -g codex-implement \
-            "$trusted_schema" \
-            "$output_schema"
-          sudo install \
-            -m 600 \
-            -o codex-implement \
-            -g codex-implement \
-            /dev/null \
-            "$output_file"
-
-          # Only the credential server holds the AWS keys. Codex and its
-          # sandboxed tools get its loopback URI and token, and the sandbox
-          # must not reach it.
-          start_aws_credential_server \
-            "$credential_proxy_dir" \
-            codex-implement \
-            "$codex_bin" \
-            "$GITHUB_WORKSPACE" \
-            --config 'sandbox_workspace_write.network_access=false' \
-            --permission-profile :workspace
-
-          # The runner intentionally opens stdin before sudo changes users.
-          # shellcheck disable=SC2024
-          sudo -u codex-implement -- env -i \
-            AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN" \
-            AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDENTIAL_SERVER_URI" \
-            AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
-            AWS_EC2_METADATA_DISABLED=true \
-            AWS_REGION="$AWS_REGION" \
-            CODEX_HOME=/home/codex-implement/.codex \
-            GIT_OPTIONAL_LOCKS=0 \
-            HOME=/home/codex-implement \
-            LANG=C.UTF-8 \
-            LOGNAME=codex-implement \
-            PATH="$PATH" \
-            SHELL=/bin/bash \
-            USER=codex-implement \
-            /usr/bin/timeout \
-            --signal=TERM \
-            --kill-after=30s \
-            2h \
-            "$codex_bin" \
-            --ask-for-approval never \
-            --sandbox workspace-write \
-            --disable apps \
-            --disable browser_use \
-            --disable computer_use \
-            --disable hooks \
-            --disable image_generation \
-            --disable multi_agent \
-            --disable plugins \
-            --disable view_image \
-            --strict-config \
-            --model "$CODEX_MODEL" \
-            --config \
-              "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"" \
-            --config 'model_provider="amazon-bedrock"' \
-            --config 'web_search="disabled"' \
-            --config 'project_doc_max_bytes=0' \
-            --config 'allow_login_shell=false' \
-            --config 'history.persistence="none"' \
-            --config 'sandbox_workspace_write.network_access=false' \
-            --config 'sandbox_workspace_write.exclude_slash_tmp=true' \
-            --config \
-              'sandbox_workspace_write.exclude_tmpdir_env_var=true' \
-            --config 'shell_environment_policy.inherit="core"' \
-            --config \
-              'shell_environment_policy.set={HOME="/home/codex-implement",GIT_OPTIONAL_LOCKS="0"}' \
-            --config \
-              'shell_environment_policy.exclude=["AWS_*","GH_*","GITHUB_*"]' \
-            exec \
-            --ignore-user-config \
-            --ignore-rules \
-            --cd "$GITHUB_WORKSPACE" \
-            --output-last-message "$output_file" \
-            --output-schema "$output_schema" \
-            --color never \
-            --ephemeral \
-            - < "$prompt_file"
-
-          sudo install \
-            -m 600 \
-            -o "$(id -un)" \
-            -g "$(id -gn)" \
-            "$output_file" \
-            "${RUNNER_TEMP}/codex-implementation-result.json"
-
-          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
-          sudo chmod -R u+rwX,go-rwx "$GITHUB_WORKSPACE"
-
-          export AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
-          export CODEX_CREDENTIAL_PROXY_TOKEN="$AWS_CREDENTIAL_SERVER_TOKEN"
-          export CODEX_RUNTIME_CREDENTIALS_PATH="$AWS_CREDENTIAL_SERVER_AUDIT"
-          python3 "$TOOLKIT_PATH/scripts/codex_issue_implementation.py" \
-            validate-model \
-            "${RUNNER_TEMP}/codex-implementation-result.json" \
-            "${RUNNER_TEMP}/codex-implementation-state.json" \
-            "${RUNNER_TEMP}/codex-implementation-artifact.json" \
-            "${RUNNER_TEMP}/codex-implementation.patch" \
-            "$GITHUB_WORKSPACE"
-          unset \
-            AWS_CONTAINER_AUTHORIZATION_TOKEN \
-            CODEX_CREDENTIAL_PROXY_TOKEN \
-            CODEX_RUNTIME_CREDENTIALS_PATH
+        run: exec python3 "$TOOLKIT_PATH/scripts/model_job.py" worker
 
       - name: Upload validated publication bundle
         if: >-
