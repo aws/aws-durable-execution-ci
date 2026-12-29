@@ -229,7 +229,7 @@ jobs:
           allowed_bots: dependabot
           classify_inline_comments: "false"
           prompt: ${{ steps.review-inputs.outputs.prompt }}
-          # The CLI wrapper enforces the 20-round limit directly to avoid the
+          # The CLI wrapper enforces the 60-round limit directly to avoid the
           # action's incorrect num_turns comparison. See anthropics/claude-code-action#1795.
           claude_args: |
             --model ${{ steps.review-config.outputs.model }}

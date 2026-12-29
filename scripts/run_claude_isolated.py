@@ -57,7 +57,7 @@ def run(model: Model) -> int:
         model.prepare(environment)
         # The SDK exchanges messages with the CLI over stdin and stdout.
         # The CLI enforces its own turn limit.
-        return model.run([claude, "--max-turns", "20", *sys.argv[1:]], stderr=stderr)
+        return model.run([claude, "--max-turns", "60", *sys.argv[1:]], stderr=stderr)
 
 
 def main() -> int:
