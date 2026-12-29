@@ -50,7 +50,7 @@ sys.exit(17)
         self.assertEqual(result.returncode, 17, result)
         output = json.loads(result.stdout)
         self.assertEqual(output["args"], [
-            "--max-turns", "20", "--model", "model name", "--no-session-persistence",
+            "--max-turns", "60", "--model", "model name", "--no-session-persistence",
         ])
         self.assertEqual(output["input"], "fixture stdin\n")
         self.assertEqual(result.stderr, "")

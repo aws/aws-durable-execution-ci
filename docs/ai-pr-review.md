@@ -290,7 +290,7 @@ Codex defaults to `us-west-2`. Use the `region` input to select another AWS
 region for the Codex review.
 
 Claude runs in bare mode with only the `Read`, `Grep`, and `Glob` built-in
-tools available. Its CLI limits each review to 20 agentic rounds, and the
+tools available. Its CLI limits each review to 60 agentic rounds, and the
 generation job has a 30-minute timeout. The isolated CLI wrapper applies the
 turn limit directly to work around
 [anthropics/claude-code-action#1795](https://github.com/anthropics/claude-code-action/issues/1795),
