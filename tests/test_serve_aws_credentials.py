@@ -363,11 +363,13 @@ class CredentialServerTest(unittest.TestCase):
             datetime(2026, 8, 22, 6, 30, tzinfo=timezone.utc),
         )
 
-    def test_startup_retries_network_errors_and_5xx_only_twice(self):
+    def test_startup_retries_network_errors_and_5xx_with_backoff(self):
         failures = [
             urllib.error.URLError("private network detail"),
-            urllib.error.HTTPError("https://example.invalid", 503, "status", {}, io.BytesIO()),
-            urllib.error.HTTPError("https://example.invalid", 429, "status", {}, io.BytesIO()),
+            *(
+                urllib.error.HTTPError("https://example.invalid", status, "status", {}, io.BytesIO())
+                for status in (503, 429, 500, 502, 504, 503)
+            ),
         ]
         with patch("urllib.request.urlopen", side_effect=failures) as urlopen, patch(
             "scripts.serve_aws_credentials.sleep",
@@ -376,14 +378,25 @@ class CredentialServerTest(unittest.TestCase):
                 initial_credentials(lambda: request_github_oidc_token(
                     "https://example.invalid/oidc", "request-token",
                 ))
-        self.assertEqual(urlopen.call_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertEqual(urlopen.call_count, 7)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8, 16, 32])
 
-    def test_sts_throttling_retries_but_access_denial_does_not(self):
-        for code, expected_delays in (("Throttling", [1, 2]), ("AccessDenied", [])):
-            with self.subTest(code=code):
+    def test_sts_retries_only_transient_errors(self):
+        backoff = [1, 2, 4, 8, 16, 32]
+        key_failure = (
+            "Couldn't retrieve verification key from your identity provider,  "
+            "please reference AssumeRoleWithWebIdentity documentation for requirements"
+        )
+        for code, message, expected_delays in (
+            ("Throttling", "private detail", backoff),
+            ("IDPCommunicationError", "private detail", backoff),
+            ("InvalidIdentityToken", key_failure, backoff),
+            ("InvalidIdentityToken", "Incorrect token audience", []),
+            ("AccessDenied", "private detail", []),
+        ):
+            with self.subTest(code=code, message=message):
                 def deny(*args, **kwargs):
-                    body = f"<Error><Code>{code}</Code><Message>private detail</Message></Error>"
+                    body = f"<Error><Code>{code}</Code><Message>{message}</Message></Error>"
                     raise urllib.error.HTTPError("https://example.invalid", 400, "status", {},
                                                  io.BytesIO(body.encode()))
 

@@ -24,7 +24,7 @@ from typing import Any, Callable
 OIDC_AUDIENCE = "sts.amazonaws.com"
 REFRESH_WINDOW = timedelta(minutes=15)
 REQUEST_TIMEOUT_SECONDS = 15
-STARTUP_RETRY_DELAYS = (1, 2)
+STARTUP_RETRY_DELAYS = (1, 2, 4, 8, 16, 32)
 STARTUP_TIMEOUT_SECONDS = (
     (len(STARTUP_RETRY_DELAYS) + 1) * 2 * REQUEST_TIMEOUT_SECONDS
     + sum(STARTUP_RETRY_DELAYS) + 10
@@ -43,10 +43,17 @@ OIDC_ENVIRONMENT = (
 ROLE_SESSION_DURATION_SECONDS = 3600
 ROLE_SESSION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9+=,.@_-]{2,64}$")
 STS_CODE_PATTERN = re.compile(r"[A-Za-z]{1,64}")
-STS_THROTTLING_CODES = {
+# STS errors that a later attempt can clear: throttling, and STS failing to
+# reach the identity provider, which AWS documents as often transient.
+STS_RETRYABLE_CODES = {
     "Throttling", "ThrottlingException", "TooManyRequestsException",
     "RequestLimitExceeded", "RequestThrottled", "RequestThrottledException",
+    "IDPCommunicationError",
 }
+# STS returns this InvalidIdentityToken message when it briefly cannot fetch
+# GitHub's OIDC signing keys. Other InvalidIdentityToken errors, such as a
+# wrong audience, are configuration errors.
+STS_KEY_RETRIEVAL_FAILURE = "Couldn't retrieve verification key"
 
 
 class MissingEnvironment(RuntimeError):
@@ -96,13 +103,24 @@ def validate_credentials(credentials: dict[str, Any]) -> dict[str, str]:
     return {name: credentials[name] for name in required}
 
 
-def sts_error_code(error: urllib.error.HTTPError) -> str | None:
+def sts_error(error: urllib.error.HTTPError) -> tuple[str | None, str]:
+    """Return the code and the message of an STS error response."""
     try:
         root = ElementTree.fromstring(error.read(65_536))
-        code = xml_text(root, "Code")
+        fields = {
+            element.tag.rsplit("}", 1)[-1]: element.text or ""
+            for element in root.iter()
+        }
     except Exception:
-        return None
-    return code if STS_CODE_PATTERN.fullmatch(code) else None
+        return None, ""
+    code = fields.get("Code", "")
+    return (code if STS_CODE_PATTERN.fullmatch(code) else None), fields.get("Message", "")
+
+
+def retryable_sts_error(code: str | None, message: str) -> bool:
+    if code == "InvalidIdentityToken":
+        return STS_KEY_RETRIEVAL_FAILURE in message
+    return code in STS_RETRYABLE_CODES
 
 
 def read_response(
@@ -115,8 +133,8 @@ def read_response(
             return response.read(1_000_001), status
     except urllib.error.HTTPError as error:
         with error:
-            code = sts_error_code(error) if sts else None
-        if error.code == 429 or 500 <= error.code <= 599 or code in STS_THROTTLING_CODES:
+            code, message = sts_error(error) if sts else (None, "")
+        if error.code == 429 or 500 <= error.code <= 599 or retryable_sts_error(code, message):
             raise RetryableCredentialError(failure, error.code, code) from error
         raise CredentialRequestError(failure, error.code, code) from error
     except (OSError, HTTPException) as error:
